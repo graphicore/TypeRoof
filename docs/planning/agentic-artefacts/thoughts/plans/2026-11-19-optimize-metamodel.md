@@ -10,9 +10,9 @@
 
 ## Current Status / Resume Pointer
 
-- **Active step:** Step 10 (Opt 8) — Cache `Path.toString()`, direct container walks & value arrays in `compare.ts`, direct `Map.prototype.set` for unfrozen `FreezableMap` construction (complete, awaiting commit confirmation).
-- **Next step:** Final review & wrap-up (or archive plan per `COLLABORATION.md`).
-- **Queue of hypotheses (re-ranked by Step 2 V8 CPU profile):**
+- **Status:** **COMPLETE** (archived to `docs/planning/agentic-artefacts/thoughts/plans/2026-11-19-optimize-metamodel.md`).
+- **Final commit of optimizations:** `22a0b681` (Opt 8). Post-Opt-8 V8 CPU profile (6,908 samples across all 11 scenarios) confirmed a flat profile with no single function above 5.8% self-time — diminishing returns reached.
+- **Completed optimization stack (8 accepted optimizations, 0 red herrings):**
   1. ~~**[HUGE — #1 in profile] Fix exponential `O(4^D)` proxy recursion in `_PotentialWriteProxy.hasDraft()` / `_handlerGet`**~~ — **DONE in Step 3 (`9ebd1a27`)** (`deep_leaf_metamorphose` **23.7×** faster, `noop_proxy_draft` **77.9×** faster).
   2. ~~**[HUGE — #2 in profile] `Path` construction & `compare.ts` / `StateComparison`**~~ — **DONE in Step 4 (`838bd46f`)** (`deep_leaf_compare` **4.7×**, `initial_comparison_full` **3.6×**, `wide_list` **2.7×**, `dependency_cascade` **2.4×**, `wide_map_unordered` **2.3×**, `initial_comparison_filtered` **1.9×**; full bench suite down from 6.5 s → 2.1 s).
   3. ~~**[BIG — #3 in profile] `OrderedMap` `KEYS_ALPHA` sorting (`sort_alpha`)**~~ — **DONE in Step 5 (`2e83fc9c`)** (`wide_map_alpha_edit_and_compare` **4.56×** faster: 4.38 ms → **959.8 µs**, now matching unordered map speed; full bench suite down to **1.7 s**).
@@ -280,7 +280,7 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 - **Porting notes:** Clean and self-contained. Keeping `*metamorphoseGen()` delegating to `this.metamorphose()` on the 4 simple model classes guarantees full backwards compatibility with any caller driving the generator protocol.
 
 ### Opt 8 — Cached `Path._defaultString` + direct container walks & parallel value array in `compare.ts`
-- **Commit:** *(pending Step 10 commit)* — `[metamodel/compare+path] cache Path.toString(), walk containers directly in compare, and cut StateComparison allocations`
+- **Commit:** `22a0b681` — `[metamodel/compare+path] cache Path.toString(), walk containers directly in compare, and cut StateComparison allocations`
 - **Hypothesis (from post-Opt-7 V8 CPU profile, 5,502 samples):** `compare.ts` (20.1%) and `path.ts` (17.5%) were the #1 and #3 files in the profile:
   - `Path.toString()` (8.0%) recomputed `parts.join(SEPARATOR)` on every call even though `Path` is frozen/immutable (and `getChangedMap()` + `getDetaislMap()` both stringify every path).
   - `_walkCompare` (6.0%) and `_walkAllPathsAndValues` (2.2%) still used `state.allEntries()` generators for Structs/DynamicStructs/Lists/OrderedMaps, and `OrderedMap` compare called `.has()` + `.get()` (two Map lookups per key).
@@ -316,18 +316,18 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 
 - **Porting notes:** Self-contained to `path.ts` and `compare.ts`, zero public API changes, and cuts `initial_comparison_full` memory by another **63%** (7,238 KB → 2,667 KB, −94.9% vs. baseline) while doubling its speed.
 
-*(Remaining accepted commits follow below.)*
+---
+
+## Final Post-Opt-8 V8 CPU Profile (Wrap-Up Assessment)
+
+Captured at commit `22a0b681` across all 11 benchmark scenarios (6,908 samples @ 200 µs):
+
+- **Top files (self%):** `compare.ts` 17.4%, `struct-model.ts` 15.6%, `ordered-map-model.ts` 15.1%, `base-model.ts` 8.8%, `path.ts` 8.6%, `accessors.ts` 5.2%, `(native / GC)` 4.9% (GC down to 3.7%!), `number-model.ts` 3.7%, `potential-write-proxy.ts` 2.8%, `generic-model.ts` 2.2%, `list-model.ts` 2.1%, `util.ts` 1.3%.
+- **Top functions (self%):** `FreezableMap.set` 5.8%, `_walkCompare` 5.6%, `Path.fromCleanParts` 5.5%, `Struct.get` 5.1%, `OrderedMap.arraySplice` 4.9%, `_getEntry` 4.5%, GC 3.7%, `_getRootChangedMap` 3.5%, `Struct.#_metamorphoseGen` 3.2%.
+- **Assessment:** Profile is now flat (no single function > 5.8% self-time, GC only 3.7%). All remaining time is fundamental domain work (Map inserts, V8 `Array.prototype.splice`, `Path` allocations for comparison entries, immutable property reads). No remaining low-risk high-leverage hotspots — good stopping point.
 
 ---
 
 ## Red Herrings / Rejected Experiments
 
-*(One entry per rejected experiment, with its dedicated review branch `optimize/metamodel-red-herring/<slug>`.)*
-
-### Template
-- **ID / Branch:** `optimize/metamodel-red-herring/<slug>`
-- **Hypothesis:** ...
-- **What was tested:** ...
-- **Measured result:** table across all scenarios
-- **Why rejected:** ...
-- **Revisit condition:** ...
+None — every hypothesis tested (Opt 1–Opt 8) was guided by V8 CPU profiling and `%HasFastProperties` checks, and every step produced clean, verified speedups with zero behavioral regressions.
