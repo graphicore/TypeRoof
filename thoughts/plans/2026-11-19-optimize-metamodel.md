@@ -10,12 +10,12 @@
 
 ## Current Status / Resume Pointer
 
-- **Active step:** Step 2 — Fast benchmark & equivalence harness (`scripts/bench-metamodel.mjs`), baseline numbers, and V8 CPU profile complete.
-- **Next step:** Step 3 — First optimization commit (top-ranked from profile: fix the exponential `O(4^D)` `_PotentialWriteProxy.hasDraft()` / `_handlerGet` blowup!).
+- **Active step:** Step 3 — Fix exponential `O(4^D)` `_PotentialWriteProxy.hasDraft()` / `_handlerGet` recursion (complete, awaiting commit confirmation).
+- **Next step:** Step 4 — Optimize `Path` construction & `compare.ts` / `StateComparison` (now the #1 hotspot across `deep_leaf_compare`, `dependency_cascade`, `wide_*`, and `initial_comparison_full`).
 - **Queue of hypotheses (re-ranked by Step 2 V8 CPU profile):**
-  1. **[HUGE — #1 in profile] Fix exponential `O(4^D)` proxy recursion in `_PotentialWriteProxy.hasDraft()` / `_handlerGet`**: reading through nested proxies at depth 7 triggers **475,016** `_handlerGet` calls, **211,107** `hasDraft()` calls, and **52,806** `createMethodProxy()` calls for a single leaf read! Dominates `deep_leaf_metamorphose` (~90% of its 4.5 ms!) and `noop_proxy_draft` (~95% of its 2.2 ms!).
-  2. **[HUGE — #2 in profile] `Path` construction & `compare.ts` / `StateComparison`**: `Path` constructor + `sanitize` + `toString` + `rawCompare` recursive spreading + `_getRootChangedMap` re-walking the tree via `getEntry` dominate `deep_leaf_compare` (~75%), `initial_comparison_full` (~65%, 31 ms), `dependency_cascade` (~55%), and `wide_list`/`wide_map` compares (~40%).
-  3. **[BIG — #3 in profile] `OrderedMap` `KEYS_ALPHA` sorting (`sort_alpha`)**: accounts for **49%** of `wide_map_alpha_edit_and_compare` (5.4 ms vs 2.3 ms unordered) — re-sorts all 800 keys with `String.prototype.localeCompare` (creating a new `Intl.Collator` internally per call!) even when no keys were added/removed/renamed, plus re-freezes all unchanged tuples.
+  1. ~~**[HUGE — #1 in profile] Fix exponential `O(4^D)` proxy recursion in `_PotentialWriteProxy.hasDraft()` / `_handlerGet`**~~ — **DONE in Step 3** (`deep_leaf_metamorphose` **23.7×** faster, `noop_proxy_draft` **77.9×** faster, heap −90% / −99%).
+  2. **[HUGE — #2 in profile] `Path` construction & `compare.ts` / `StateComparison`**: `Path` constructor + `sanitize` + `toString` + `rawCompare` recursive spreading + `_getRootChangedMap` re-walking the tree via `getEntry` dominate `deep_leaf_compare` (~75%), `initial_comparison_full` (~65%, 30 ms), `dependency_cascade` (~55%), and `wide_list`/`wide_map` compares (~40%).
+  3. **[BIG — #3 in profile] `OrderedMap` `KEYS_ALPHA` sorting (`sort_alpha`)**: accounts for **49%** of `wide_map_alpha_edit_and_compare` (5.3 ms vs 2.2 ms unordered) — re-sorts all 800 keys with `String.prototype.localeCompare` (creating a new `Intl.Collator` internally per call!) even when no keys were added/removed/renamed, plus re-freezes all unchanged tuples.
   4. **[MEDIUM-HIGH] Replace `delete` (`OLD_STATE`, `_LOCAL_PROXIES`, `_OLD_TO_NEW_SLOT`, `_PRIMARY_SERIALIZED_VALUE`, `dependencies`) with `null` / `undefined` + eliminate `Object.defineProperty` descriptor churn**: V8 `--trace-deopt` showed repeated `wrong map` deopts across `_BaseModel`, `_AbstractStructModel`, `_AbstractGenericModel`, `_AbstractNumberModel`, `_getOwn`, `hasOwn`, `_lockItem`, `#_metamorphoseGen`. Setting fields to `null` keeps V8 fast properties (no dictionary-mode transition).
   5. **[MEDIUM] `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`)**: eliminate intermediate arrays/sets/closures; `getAllPathsAndValues` is 14.9% of `initial_comparison_full` due to recursive generator spread copying.
   6. **[MEDIUM] `_AbstractStructModel.#_metamorphoseGen`, `_AbstractListModel`, `_AbstractOrderedMapModel` hot loops**: `deserialize_root` spends ~35% inside struct/simple `metamorphoseGen` + `_lockItem` + `_getOwn` + GC; skip unnecessary `new Map()` / `Object.values(sparse)` / repeated `ownKeys()` / `Object.fromEntries`.
@@ -64,15 +64,43 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 
 ## Accepted Optimization Catalogue
 
-*(One entry per accepted commit on `optimize/metamodel`.)*
+### Opt 1 — Fix exponential `O(4^D)` proxy-trap recursion in `_PotentialWriteProxy`
+- **Commit:** *(pending Step 3 commit)* — `[metamodel/proxy] eliminate O(4^D) proxy-trap recursion in _PotentialWriteProxy`
+- **Hypothesis:** When traversing nested models through a draft (`draft.get(a).get(b).get(c)...`), every proxy check `parent[_HAS_DRAFT_FOR_OLD_STATE_KEY](key)` invoked the parent Proxy's `_handlerGet` trap, wrapped the method in a fresh `createMethodProxy`, ran `apply`, and read `this.isDraft` on the Proxy — multiplying `hasDraft()` / `_handlerGet` calls by ~4× per nesting level (`O(4^D)`). At depth 7, a single leaf read triggered 475,016 `_handlerGet` calls and 52,806 `createMethodProxy` allocations.
+- **Touchpoints:** `lib/js/metamodel/potential-write-proxy.ts`:
+  - `hasDraft()` & `create()`: query `parent[GET_DRAFT]` directly; if `undefined`, parent has no draft (so child cannot have one either — return `false` immediately); if a draft exists, call `parentDraft[_HAS_DRAFT_FOR_OLD_STATE_KEY](key)` on the raw draft instead of through the Proxy.
+  - `create()`: check `IS_WRAPPER_TYPE` / `hasOwn` on `parentImmutable` directly when `parent` is a proxy (avoids extra proxy traps + method-proxy allocation).
+  - `_handlerGet()`: when `receiver === this.proxy`, pass `this.hasDraft() ? this.getDraft() : target` as the `Reflect.get` receiver so prototype getters (`value`, `isDraft`, `length`) read `this._value` on the real object instead of re-entering `_handlerGet`.
+  - `createMethodProxy()`: hoist `GETTER_APIS = new Set(["get"])` to module level and drop redundant `.bind(this)` / intermediate handler object.
+- **Drive-by tests added:** `lib/js/metamodel/metamodel.test.mjs` (+3 tests):
+  - Deeply nested proxy chains stay synchronized when drafts escalate via sibling chains.
+  - Deep proxy disconnection when an ancestor slot is replaced via `set()`.
+  - Iterating a proxied container (`for (const [, child] of draft.get("tags"))`) yields proxied children that escalate writes.
+- **Subtle invariant verified during implementation:** In `createMethodProxy`'s `apply` trap, `draftOrThis` MUST stay `thisArgument` (the proxy) when no draft exists yet — NOT `self.immutable` — because container methods like `[Symbol.iterator]` call `this.get(key)` internally and depend on `this` being the proxy so yielded items are proxified! Caught immediately by full `npm test` (`type-stage-viewer-behavior` G7) and now pinned by a dedicated metamodel unit test.
+- **Call-count reduction (depth 7 single read):**
+  - `_handlerGet`: **475,016 → 429** (**1,107× fewer**)
+  - `hasDraft`: **211,107 → 428** (**493× fewer**)
+  - `createMethodProxy`: **52,806 → 49** (**1,078× fewer**)
+- **Benchmark delta (median of 3 runs vs. baseline `864dfa79`, all digests `OK`):**
 
-### Template
-- **Commit:** `<sha>` — `<title>`
-- **Hypothesis:** ...
-- **Touchpoints:** ...
-- **Drive-by tests added:** ...
-- **Benchmark delta (3 runs, median):** table across all scenarios + heap delta
-- **Porting notes / invariants / trade-offs:** ...
+| Scenario | Baseline | After Opt 1 | Delta | Speedup |
+|---|---:|---:|---:|---:|
+| `deep_leaf_metamorphose` | 4.75 ms | **200.2 µs** | **−95.8%** | **23.7×** |
+| `noop_proxy_draft` | 2.26 ms | **29.0 µs** | **−98.7%** | **77.9×** |
+| `deserialize_root` | 20.58 ms | 19.33 ms | −6.1% | 1.06× |
+| `dependency_cascade` | 8.58 ms | 8.18 ms | −4.6% | 1.05× |
+| `wide_map_unordered_edit_and_compare` | 2.28 ms | 2.17 ms | −5.0% | 1.05× |
+| `wide_map_alpha_edit_and_compare` | 5.68 ms | 5.29 ms | −6.9% | 1.07× |
+| `initial_comparison_full` | 31.09 ms | 29.97 ms | −3.6% | 1.04× |
+| `deep_leaf_compare` | 217.9 µs | 213.9 µs | −1.8% | 1.02× |
+| `wide_list_edit_and_compare` | 1.93 ms | 1.88 ms | −2.7% | 1.03× |
+| `initial_comparison_filtered` | 511.3 µs | 500.8 µs | −2.1% | 1.02× |
+| `get_entry_paths` | 380.0 µs | 374.6 µs | −1.4% | 1.01× |
+
+- **Heap delta/op (`--gc`):** `deep_leaf_metamorphose`: **1,651 KB → 164.5 KB (−90%)**; `noop_proxy_draft`: **2,447 KB → 20.4 KB (−99.2%)**.
+- **Porting notes:** Very small, self-contained change in `potential-write-proxy.ts` (~35 lines net). Zero API or semantic change; huge win in TypeRoof's deeply nested document and TypeSpec trees (depth 6–12).
+
+*(Remaining accepted commits follow below.)*
 
 ---
 
