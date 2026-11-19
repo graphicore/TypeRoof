@@ -10,12 +10,12 @@
 
 ## Current Status / Resume Pointer
 
-- **Active step:** Step 4 — Optimize `Path` construction & `compare.ts` / `StateComparison` (complete, awaiting commit confirmation).
-- **Next step:** Step 5 — Optimize `OrderedMap` `KEYS_ALPHA` sorting (`sort_alpha` via cached `Intl.Collator` + skip re-sort when keys are unchanged).
+- **Active step:** Step 5 — Optimize `OrderedMap` `KEYS_ALPHA` sorting (complete, awaiting commit confirmation).
+- **Next step:** Step 6 — Replace `delete` (`OLD_STATE`, `_LOCAL_PROXIES`, `_OLD_TO_NEW_SLOT`, `_PRIMARY_SERIALIZED_VALUE`, `dependencies`) with `null` / `undefined` + evaluate `Object.defineProperty` descriptor churn.
 - **Queue of hypotheses (re-ranked by Step 2 V8 CPU profile):**
   1. ~~**[HUGE — #1 in profile] Fix exponential `O(4^D)` proxy recursion in `_PotentialWriteProxy.hasDraft()` / `_handlerGet`**~~ — **DONE in Step 3 (`9ebd1a27`)** (`deep_leaf_metamorphose` **23.7×** faster, `noop_proxy_draft` **77.9×** faster).
-  2. ~~**[HUGE — #2 in profile] `Path` construction & `compare.ts` / `StateComparison`**~~ — **DONE in Step 4** (`deep_leaf_compare` **4.7×**, `initial_comparison_full` **3.6×**, `wide_list` **2.7×**, `dependency_cascade` **2.4×**, `wide_map_unordered` **2.3×**, `initial_comparison_filtered` **1.9×**; full bench suite down from 6.5 s → 2.1 s).
-  3. **[BIG — #3 in profile] `OrderedMap` `KEYS_ALPHA` sorting (`sort_alpha`)**: now dominates `wide_map_alpha_edit_and_compare` (4.1 ms vs 1.0 ms unordered — **~75%** of its runtime!) and shows up in `deserialize_root` too.
+  2. ~~**[HUGE — #2 in profile] `Path` construction & `compare.ts` / `StateComparison`**~~ — **DONE in Step 4 (`838bd46f`)** (`deep_leaf_compare` **4.7×**, `initial_comparison_full` **3.6×**, `wide_list` **2.7×**, `dependency_cascade` **2.4×**, `wide_map_unordered` **2.3×**, `initial_comparison_filtered` **1.9×**; full bench suite down from 6.5 s → 2.1 s).
+  3. ~~**[BIG — #3 in profile] `OrderedMap` `KEYS_ALPHA` sorting (`sort_alpha`)**~~ — **DONE in Step 5** (`wide_map_alpha_edit_and_compare` **4.56×** faster: 4.38 ms → **959.8 µs**, now matching unordered map speed; full bench suite down to **1.7 s**).
   4. **[MEDIUM-HIGH] Replace `delete` (`OLD_STATE`, `_LOCAL_PROXIES`, `_OLD_TO_NEW_SLOT`, `_PRIMARY_SERIALIZED_VALUE`, `dependencies`) with `null` / `undefined` + eliminate `Object.defineProperty` descriptor churn**: V8 `--trace-deopt` showed repeated `wrong map` deopts across `_BaseModel`, `_AbstractStructModel`, `_AbstractGenericModel`, `_AbstractNumberModel`, `_getOwn`, `hasOwn`, `_lockItem`, `#_metamorphoseGen`. Setting fields to `null` keeps V8 fast properties (no dictionary-mode transition).
   5. **[MEDIUM] `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`)**: eliminate intermediate arrays/sets/closures.
   6. **[MEDIUM] `_AbstractStructModel.#_metamorphoseGen`, `_AbstractListModel`, `_AbstractOrderedMapModel` hot loops**: `deserialize_root` (~19.5 ms) and `dependency_cascade` (~3.4 ms) spend most remaining time inside struct/simple `metamorphoseGen` + `_lockItem` + `_getOwn` + GC.
@@ -101,7 +101,7 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 - **Porting notes:** Very small, self-contained change in `potential-write-proxy.ts` (~35 lines net). Zero API or semantic change; huge win in TypeRoof's deeply nested document and TypeSpec trees (depth 6–12).
 
 ### Opt 2 — Optimize `Path` construction and `compare.ts` / `StateComparison`
-- **Commit:** *(pending Step 4 commit)* — `[metamodel/compare+path] stack-based compare walk, value capture, and Path fast-path`
+- **Commit:** `838bd46f` — `[metamodel/compare+path] stack-based compare walk, value capture, and Path fast-path`
 - **Hypothesis:** V8 CPU profiles showed `Path` construction (`sanitize` `.map().flat()` + 4× `Object.defineProperty` + `toString` `[prefix, ...parts].join`), `rawCompare`'s recursive generator `O(depth²)` path-spread copying, `getAllPathsAndValues` recursive generator copying, and `_getRootChangedMap` re-walking the state tree from root via `getEntry()` for every changed path accounted for 40–75% of all comparison scenarios.
 - **Touchpoints:**
   - `lib/js/metamodel/path.ts`:
@@ -130,6 +130,28 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 
 - **Heap delta/op (`--gc`, vs baseline):** `deep_leaf_compare` **642 KB → 126 KB (−80%)**, `wide_list_edit_and_compare` **3,270 KB → 1,075 KB (−67%)**, `initial_comparison_full` **52,256 KB → 9,157 KB (−82.5%)**, `initial_comparison_filtered` **374 KB → 167 KB (−55%)**.
 - **Porting notes:** Clean, localized changes in `path.ts` and `compare.ts`. `Path` instances are now `Object.freeze(this)` (same external immutability as previous non-writable `defineProperty` fields, plus prevents ad-hoc property additions). `rawCompare` and `compare` public generator signatures and exact output ordering are preserved.
+
+### Opt 3 — Optimize `OrderedMap` `KEYS_ALPHA` sorting & skip redundant key-only re-sort
+- **Commit:** *(pending Step 5 commit)* — `[metamodel/ordered-map] cache Intl.Collator in sort_alpha and skip redundant key-only re-sort`
+- **Hypothesis:** Post-Opt-2 V8 CPU profile of `wide_map_alpha_edit_and_compare` showed **65.2%** of total samples in `sort_alpha` (62.6%) + `[MAP_ORDER.KEYS_ALPHA]` (2.6%): `String.prototype.localeCompare(b, undefined, { sensitivity: "base" })` re-parses locale options on every comparison (~50× slower than a cached `Intl.Collator`), `[MAP_ORDER.KEYS_ALPHA]` built an intermediate `Map`, `keys[]`, and fresh `[key, data]` tuples instead of sorting entries directly, and `#_metamorphoseGen` re-sorted the entire map even on value-only edits where the key sequence was identical to `oldState`.
+- **Touchpoints:**
+  - `lib/js/metamodel/util.ts`: replace per-call `a.localeCompare(b, undefined, { sensitivity: "base" })` with a module-level cached `new Intl.Collator(undefined, { sensitivity: "base" }).compare(a, b)` (~50× faster on actual sorts, identical ordering semantics).
+  - `lib/js/metamodel/ordered-map-model.ts`:
+    - `[MAP_ORDER.KEYS_ALPHA]` & `[MAP_ORDER.KEYS_ALPHA_REVERSE]`: sort a shallow copy of `values` directly by `sort_alpha(a[0], b[0])` without intermediate `Map` / `keys[]` / tuple allocations.
+    - `#_metamorphoseGen`: for key-only orderings (`KEYS_ALPHA`, `KEYS_ALPHA_REVERSE`), when `oldState !== null` and the key sequence matches `oldState.value` element-for-element, skip the redundant re-sort (note: `CUSTOM` / `CUSTOM_REVERSE` still always run because custom comparators may inspect values). When ordering does run, copy back via indexed assignment instead of `splice(0, Infinity)` + `push`.
+- **Drive-by tests added:** `lib/js/metamodel/metamodel.test.mjs` (+1 test + expanded `KEYS_ALPHA` test):
+  - `KEYS_ALPHA` case-insensitive (`sensitivity: "base"`) insertions, deletions, `unshift` out-of-order re-sorting.
+  - `KEYS_ALPHA_REVERSE` initial sort, value-only edit, and key insertion re-sort.
+  - `CUSTOM` ordering depending on entry values still re-orders on value-only edits (pins the guard against skipping `CUSTOM` ordering).
+- **Benchmark delta (median of 3 runs vs. post-Opt-2 `838bd46f`, all digests `OK`):**
+
+| Scenario | Before (Opt 2) | After Opt 3 | Delta | Speedup |
+|---|---:|---:|---:|---:|
+| `wide_map_alpha_edit_and_compare` | 4.38 ms | **959.8 µs** | **−78.1%** | **4.56×** |
+
+- **Actual sort micro-check (800-key `KEYS_ALPHA` insert forcing re-sort):** drops from ~3.4 ms (`localeCompare`) to **856 µs** (4× faster end-to-end; pure sort step 24.4 ms → **0.46 ms** on shuffled 800 keys, **53×** faster).
+- **Heap delta/op (`--gc`):** `wide_map_alpha_edit_and_compare` **1,246 KB → 835.7 KB (−33% vs. baseline)**.
+- **Porting notes:** Tiny, surgical change (~30 lines across `util.ts` and `ordered-map-model.ts`). Zero API changes; full `Intl.Collator` semantics match `localeCompare(..., { sensitivity: "base" })`.
 
 *(Remaining accepted commits follow below.)*
 
