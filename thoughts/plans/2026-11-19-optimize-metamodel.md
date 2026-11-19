@@ -10,23 +10,55 @@
 
 ## Current Status / Resume Pointer
 
-- **Active step:** Step 1 — Core behavioral test suite (`lib/js/metamodel/`) + this plan file.
-- **Next step:** Step 2 — Fast pure-Node benchmark & equivalence harness (`scripts/bench-metamodel.mjs`), baseline numbers, and V8 CPU profile / deopt analysis.
-- **Queue of hypotheses (to be re-ranked by Step 2 CPU profile):**
-  1. Replace `delete` (`OLD_STATE`, `_LOCAL_PROXIES`, `_OLD_TO_NEW_SLOT`, `_PRIMARY_SERIALIZED_VALUE`, `dependencies`) with `null` / `undefined` assignments so V8 keeps fast hidden-class properties instead of transitioning every locked model instance into dictionary mode.
-  2. Optimize `collectDependencies` and `objectEntriesAreEqual` in `util.ts` (avoid intermediate arrays, `Object.fromEntries`, `Set`, and O(n²) `keysB.includes`).
-  3. Reduce per-instance `Object.defineProperty` descriptor churn (constructor + `#_lockAndFreeze`, `dependencies` accessor→data→locked redefinitions).
-  4. `compare.ts` / `StateComparison`: eliminate O(depth²) recursive spread copying in `rawCompare`, avoid building/sanitizing `Path` for skipped entries, avoid root-to-leaf `getEntry` re-walk in `_getRootChangedMap` (capture `newEntry` during comparison), hoist constant `Set`s, optimize list index comparison.
-  5. `accessors.ts`: remove `[...pathInstance.parts].reduce(...)` array copy + closure allocation in `_getEntry`.
-  6. `_AbstractStructModel.#_metamorphoseGen`: skip `new Map()` allocation when no serialized input, trim `collectChildDependencies` / `Object.entries` / repeated `ownKeys()` passes, fast-path unchanged fields.
-  7. `_AbstractOrderedMapModel` & `_AbstractListModel` metamorphose: avoid `Object.values(this._value).length === 0` sparse-array allocation, avoid re-freezing unchanged `[key, immutable]` tuples, skip re-sorting when keys didn't change.
-  8. Evaluate sync fast-path vs. generator (`function*` / `yield*`) allocation overhead on the hot sync `metamorphose()` path.
+- **Active step:** Step 2 — Fast benchmark & equivalence harness (`scripts/bench-metamodel.mjs`), baseline numbers, and V8 CPU profile complete.
+- **Next step:** Step 3 — First optimization commit (top-ranked from profile: fix the exponential `O(4^D)` `_PotentialWriteProxy.hasDraft()` / `_handlerGet` blowup!).
+- **Queue of hypotheses (re-ranked by Step 2 V8 CPU profile):**
+  1. **[HUGE — #1 in profile] Fix exponential `O(4^D)` proxy recursion in `_PotentialWriteProxy.hasDraft()` / `_handlerGet`**: reading through nested proxies at depth 7 triggers **475,016** `_handlerGet` calls, **211,107** `hasDraft()` calls, and **52,806** `createMethodProxy()` calls for a single leaf read! Dominates `deep_leaf_metamorphose` (~90% of its 4.5 ms!) and `noop_proxy_draft` (~95% of its 2.2 ms!).
+  2. **[HUGE — #2 in profile] `Path` construction & `compare.ts` / `StateComparison`**: `Path` constructor + `sanitize` + `toString` + `rawCompare` recursive spreading + `_getRootChangedMap` re-walking the tree via `getEntry` dominate `deep_leaf_compare` (~75%), `initial_comparison_full` (~65%, 31 ms), `dependency_cascade` (~55%), and `wide_list`/`wide_map` compares (~40%).
+  3. **[BIG — #3 in profile] `OrderedMap` `KEYS_ALPHA` sorting (`sort_alpha`)**: accounts for **49%** of `wide_map_alpha_edit_and_compare` (5.4 ms vs 2.3 ms unordered) — re-sorts all 800 keys with `String.prototype.localeCompare` (creating a new `Intl.Collator` internally per call!) even when no keys were added/removed/renamed, plus re-freezes all unchanged tuples.
+  4. **[MEDIUM-HIGH] Replace `delete` (`OLD_STATE`, `_LOCAL_PROXIES`, `_OLD_TO_NEW_SLOT`, `_PRIMARY_SERIALIZED_VALUE`, `dependencies`) with `null` / `undefined` + eliminate `Object.defineProperty` descriptor churn**: V8 `--trace-deopt` showed repeated `wrong map` deopts across `_BaseModel`, `_AbstractStructModel`, `_AbstractGenericModel`, `_AbstractNumberModel`, `_getOwn`, `hasOwn`, `_lockItem`, `#_metamorphoseGen`. Setting fields to `null` keeps V8 fast properties (no dictionary-mode transition).
+  5. **[MEDIUM] `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`)**: eliminate intermediate arrays/sets/closures; `getAllPathsAndValues` is 14.9% of `initial_comparison_full` due to recursive generator spread copying.
+  6. **[MEDIUM] `_AbstractStructModel.#_metamorphoseGen`, `_AbstractListModel`, `_AbstractOrderedMapModel` hot loops**: `deserialize_root` spends ~35% inside struct/simple `metamorphoseGen` + `_lockItem` + `_getOwn` + GC; skip unnecessary `new Map()` / `Object.values(sparse)` / repeated `ownKeys()` / `Object.fromEntries`.
+  7. **[EVALUATE] Sync fast-path vs. generator (`function*` / `yield*`) allocation overhead** on `metamorphose()` (especially simple models like `GenericModel` / `NumberModel` which can never yield a `ResourceRequirement`, showing 9.2% combined self-time in `deserialize_root`).
 
 ---
 
 ## Baseline Measurements & V8 CPU Profile
 
-*(To be populated in Step 2 after `scripts/bench-metamodel.mjs` is in place.)*
+Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.mjs` (full run: ~6.5 s without `--gc`; ~22 s with `--expose-gc --gc`).
+
+| Scenario | Median | IQR | Heap delta/op (`--gc`) | Digest |
+|---|---:|---:|---:|---|
+| `deserialize_root` | 20.58 ms | 3.53 ms | 19,880 KB | `1ba1164ab5c59158` |
+| `deep_leaf_metamorphose` | 4.75 ms | 271 µs | 1,651 KB | `29581d44cff2dfba:2e741b3c3c662f56` |
+| `deep_leaf_compare` | 217.9 µs | 5.0 µs | 642 KB | `2e741b3c3c662f56` |
+| `noop_proxy_draft` | 2.26 ms | 46.2 µs | 2,447 KB | `same-ref` |
+| `dependency_cascade` | 8.58 ms | 242 µs | 2,462 KB | `df00924c21245627:5fba6a35d4fb4b30` |
+| `wide_list_edit_and_compare` | 1.93 ms | 152 µs | 3,270 KB | `307c6da5d989834f:74ca187a4924772a` |
+| `wide_map_unordered_edit_and_compare` | 2.28 ms | 33.3 µs | 3,256 KB | `2a460137c86eb153:72545fd682476cc5` |
+| `wide_map_alpha_edit_and_compare` | 5.68 ms | 517 µs | 3,559 KB | `703d1ae0f72809e8:72545fd682476cc5` |
+| `initial_comparison_full` | 31.09 ms | 1.13 ms | 52,256 KB | `c4b0a1dfdf15b62a` |
+| `initial_comparison_filtered` | 511.3 µs | 9.6 µs | 374 KB | `4bbf1f10efccc316` |
+| `get_entry_paths` | 380.0 µs | 4.0 µs | 168 KB | `400` |
+
+### Top V8 CPU Profile Hotspots (by scenario)
+
+1. **`deep_leaf_metamorphose` (4.75 ms) & `noop_proxy_draft` (2.26 ms)**:
+   - `_PotentialWriteProxy._handlerGet`: **42–45%**
+   - `_PotentialWriteProxy.hasDraft`: **12–15%**
+   - `_AbstractStructModel[_HAS_DRAFT_FOR_PROXY]` / `_HAS_DRAFT_FOR_OLD_STATE_KEY`: **11–15%**
+   - `createMethodProxy` + `apply` + `get isDraft`: **16%**
+   - **Root cause found:** Calling `this.parent[_HAS_DRAFT_FOR_OLD_STATE_KEY](this.key)` on a *parent that is itself a Proxy* goes through the parent's `_handlerGet` (which calls `parent.hasDraft()`), wraps the method in a fresh `createMethodProxy`, calls `apply()` (which calls `parent.hasDraft()` *again*), and inside `_HAS_DRAFT_FOR_OLD_STATE_KEY` reads `this.isDraft` on the Proxy (which triggers `_handlerGet` -> `parent.hasDraft()` -> `Reflect.get` -> `this[_IS_DRAFT_MARKER]` -> `_handlerGet` -> `parent.hasDraft()`). Each level amplifies calls by **~4×**, yielding **O(4^D)**: at depth 7, a *single* read triggers **475,016 `_handlerGet` calls**!
+2. **`deep_leaf_compare` (218 µs), `initial_comparison_full` (31.1 ms), `dependency_cascade` (8.58 ms)**:
+   - `Path` constructor + `sanitize` + `toString`: **25–50%**
+   - `rawCompare` + `compare` + `_getRootChangedMap`: **20–30%**
+   - `getAllPathsAndValues` (recursive generator spread): **15%** of `initial_comparison_full`
+   - `_getOwn` / `get`: **10–11%** (caused by `_getRootChangedMap` calling `getEntry(newState, path)` to re-walk from root for every changed path!)
+3. **`wide_map_alpha_edit_and_compare` (5.68 ms)**:
+   - `sort_alpha` (`a.localeCompare(b, undefined, { sensitivity: "base" })`): **49.0%** (re-sorts all 800 keys on value-only edits + constructs collation options on every comparison).
+4. **`deserialize_root` (20.6 ms)**:
+   - `#_metamorphoseGen` (struct): **11.5%**, `_lockItem`: **7.0%**, GC: **6.9%**, `GenericModel.metamorphoseGen`: **5.9%**, `_getOwn`: **5.6%**, `_AbstractStructModel` ctor: **4.2%**, `sort_alpha`: **3.9%**, `NumberModel.metamorphoseGen`: **3.3%**.
+   - `--trace-deopt` shows numerous `wrong map` deopts on model constructors, `hasOwn`, `_getOwn`, `_lockItem`, `#_metamorphoseGen`, `metamorphoseGen` (consistent with `delete` + `Object.defineProperty` shape churn).
 
 ---
 
