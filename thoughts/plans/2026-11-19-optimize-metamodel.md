@@ -10,8 +10,8 @@
 
 ## Current Status / Resume Pointer
 
-- **Active step:** Step 9 — Sync fast-path for simple models + plain field-only struct `#_metamorphoseGen` + allocation-light `_deserializeToMap` (complete, awaiting commit confirmation).
-- **Next step:** Final cumulative benchmark summary vs. baseline `864dfa79` & review next opportunities (e.g. compare/path or wrap-up).
+- **Active step:** Step 10 (Opt 8) — Cache `Path.toString()`, direct container walks & value arrays in `compare.ts`, direct `Map.prototype.set` for unfrozen `FreezableMap` construction (complete, awaiting commit confirmation).
+- **Next step:** Final review & wrap-up (or archive plan per `COLLABORATION.md`).
 - **Queue of hypotheses (re-ranked by Step 2 V8 CPU profile):**
   1. ~~**[HUGE — #1 in profile] Fix exponential `O(4^D)` proxy recursion in `_PotentialWriteProxy.hasDraft()` / `_handlerGet`**~~ — **DONE in Step 3 (`9ebd1a27`)** (`deep_leaf_metamorphose` **23.7×** faster, `noop_proxy_draft` **77.9×** faster).
   2. ~~**[HUGE — #2 in profile] `Path` construction & `compare.ts` / `StateComparison`**~~ — **DONE in Step 4 (`838bd46f`)** (`deep_leaf_compare` **4.7×**, `initial_comparison_full` **3.6×**, `wide_list` **2.7×**, `dependency_cascade` **2.4×**, `wide_map_unordered` **2.3×**, `initial_comparison_filtered` **1.9×**; full bench suite down from 6.5 s → 2.1 s).
@@ -19,7 +19,8 @@
   4. ~~**[HUGE — EVERY MODEL IN DICTIONARY MODE] Replace `delete` (`OLD_STATE`, `_LOCAL_PROXIES`, `_OLD_TO_NEW_SLOT`, `_PRIMARY_SERIALIZED_VALUE`, `dependencies`) with `null` + eliminate `Object.defineProperty` descriptor churn**~~ — **DONE in Step 6 (`ebedb926`)** (`%HasFastProperties` flipped `false → true` across ALL 8 model classes; `deserialize_root` **2.34×** faster + **95% less heap**, `deep_leaf_metamorphose` **1.78×**, `dependency_cascade` **1.59×**, `initial_comparison_full` **1.50×**, `wide_list` **1.43×**, `wide_map_unordered` **1.28×**, `get_entry_paths` **1.22×**; full bench suite down to **1.25 s**!).
   5. ~~**[MEDIUM] `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`)**~~ — **DONE in Step 7 (`c6d5cafb`)** (`deserialize_root` −21%, `dependency_cascade` −8.8%, `wide_map_unordered` −6.3%, `get_entry_paths` −6.1%, `initial_comparison_filtered` −4.4%, `deep_leaf_metamorphose` −3.6%; zero-allocation empty-dep fast path + single-pass `collectDependencies`).
   6. ~~**[BIG] `_AbstractStructModel`, `_AbstractListModel`, and `_AbstractOrderedMapModel` hot loops**~~ — **DONE in Step 8 (`7f017c53`)** (paired A/B vs. `c6d5cafb`: `wide_list` **2.28×** / −56%, `wide_map_alpha` **2.20×** / −55%, `wide_map_unordered` **1.98×** / −50%, `get_entry_paths` **1.84×** / −46%, `noop_proxy_draft` **1.81×** / −45%, `dependency_cascade` **1.80×** / −45%, `deep_leaf_metamorphose` **1.56×** / −36%, `initial_comparison_filtered` **1.34×** / −25%, `deep_leaf_compare` **1.28×** / −22%, `initial_comparison_full` **1.21×** / −18%, `deserialize_root` **1.13×** / −11%).
-  7. ~~**[BIG for deserialization] Sync fast-path for `_BaseSimpleModel` + plain field-only struct `#_metamorphoseGen` + allocation-light `_deserializeToMap`**~~ — **DONE in Step 9** (interleaved A/B vs. `7f017c53`: `deserialize_root` **1.57×** faster: 12.17 ms → **7.75 ms** / −36.3%; `wide_list` −2.9% min / −9.3% med; `dependency_cascade` −2.9%; `deep_leaf_metamorphose` −1.3% min / −3.2% med; pure 100k simple-model lifecycle **1.48×** faster on CPU time).
+  7. ~~**[BIG for deserialization] Sync fast-path for `_BaseSimpleModel` + plain field-only struct `#_metamorphoseGen` + allocation-light `_deserializeToMap`**~~ — **DONE in Step 9 (`625595b9`)** (interleaved A/B vs. `7f017c53`: `deserialize_root` **1.57×** faster: 12.17 ms → **7.75 ms** / −36.3%; pure 100k simple-model lifecycle **1.48×** faster on CPU time).
+  8. ~~**[BIG for compare & initial comparison] Cache `Path._defaultString` + direct container walks & parallel value array in `compare.ts`**~~ — **DONE in Step 10** (vs. `625595b9`: `initial_comparison_full` **2.05×** faster / heap 7,238 KB → **2,667 KB**, `initial_comparison_filtered` **2.03×** faster / heap 90 KB → **45 KB**, `deep_leaf_compare` **1.21×**, `wide_map_alpha` **1.51×**; cumulative sum of medians across all 11 scenarios reaches **8.00×** faster vs. baseline `864dfa79`).
 
 ---
 
@@ -254,7 +255,7 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 - **Porting notes:** Every single scenario improved by **11%–56%** (every single one!). All changes are local to the 3 container model files with zero public API changes. Note the subtle proxy-iteration trap caught by our unit test: `[Symbol.iterator]` must check `!this.isDraft && !_PotentialWriteProxy.isProxy(this)` before taking the direct `this._value` fast path, because `createMethodProxy` invokes `[Symbol.iterator]` with `this = proxy` where `this.isDraft === false`.
 
 ### Opt 7 — Sync fast-path for `_BaseSimpleModel` + plain field-only struct `#_metamorphoseGen` + allocation-light `_deserializeToMap`
-- **Commit:** *(pending Step 9 commit)* — `[metamodel] direct sync metamorphose for simple models, plain-struct fast path, and allocation-light _deserializeToMap`
+- **Commit:** `625595b9` — `[metamodel] direct sync metamorphose for simple models, plain-struct fast path, and allocation-light _deserializeToMap`
 - **Hypothesis (from post-Opt-6 `deserialize_root` V8 CPU profile):** Simple leaf models (`GenericModel`, `NumberModel`, `EnumModel`, `SimpleOrEmptyModel`) can never yield a `ResourceRequirement`, yet every `createPrimalState` / `metamorphose` allocated a generator frame and drove it through `driveResolverGenSyncFailing` + `yield* createPrimalStateGen` / `yield* metamorphoseGen`. Meanwhile, plain field-only structs (no foreign keys, links, coherence functions, fallbacks, or dependencies — the bulk of leaf/row structs in a tree) allocated `localScope` `Map`, `locked` `Set`, `changedDependencyNames` `Set`, proxy objects via `this.get(name)` during `initOrder`, and `_deserializeToMap` allocated `Object.entries()` + `this.ownKeys().entries()` on every struct deserialization.
 - **Touchpoints:**
   - `lib/js/metamodel/base-model.ts`: mark `_BaseSimpleModel.static readonly _isSyncSimpleModel = true`; tighten `_BaseModel.metamorphose()` return type to `this`.
@@ -277,6 +278,43 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 
 - **Micro-benchmark (isolated CPU time):** 100k `StringModel` create+draft+metamorphose cycles dropped from **116.7 ms → 78.8 ms (−32.5%, 1.48× faster)**; 40× 500-row table deserialization dropped from **245.3 ms → 159.3 ms wall (−35.1%, 1.54× faster)**.
 - **Porting notes:** Clean and self-contained. Keeping `*metamorphoseGen()` delegating to `this.metamorphose()` on the 4 simple model classes guarantees full backwards compatibility with any caller driving the generator protocol.
+
+### Opt 8 — Cached `Path._defaultString` + direct container walks & parallel value array in `compare.ts`
+- **Commit:** *(pending Step 10 commit)* — `[metamodel/compare+path] cache Path.toString(), walk containers directly in compare, and cut StateComparison allocations`
+- **Hypothesis (from post-Opt-7 V8 CPU profile, 5,502 samples):** `compare.ts` (20.1%) and `path.ts` (17.5%) were the #1 and #3 files in the profile:
+  - `Path.toString()` (8.0%) recomputed `parts.join(SEPARATOR)` on every call even though `Path` is frozen/immutable (and `getChangedMap()` + `getDetaislMap()` both stringify every path).
+  - `_walkCompare` (6.0%) and `_walkAllPathsAndValues` (2.2%) still used `state.allEntries()` generators for Structs/DynamicStructs/Lists/OrderedMaps, and `OrderedMap` compare called `.has()` + `.get()` (two Map lookups per key).
+  - `StateComparison` allocated two parallel tuple arrays (`[status, data, path]` AND `[status, data, path, entry]`), and `FreezableMap.set()` called `Object.isFrozen(this)` on every entry while populating freshly created unfrozen maps (`changedMap`, `compareDetailsMap`, `filteredChangedMap`).
+- **Touchpoints:**
+  - `lib/js/metamodel/path.ts`:
+    - Add readonly `_defaultString` computed once in constructor (or accepted as optional `precomputedString` on `Path.fromCleanParts`), using a simple string-concatenation helper `_formatPathString`.
+    - Return `this._defaultString` in `toString()` whenever `defaultAnchoring === null || this.explicitAnchoring !== null` (still validating `defaultAnchoring` first).
+    - Combine validation + copy in `fromCleanParts()` into a single loop (avoiding a separate `parts.slice()` pass).
+  - `lib/js/metamodel/compare.ts`:
+    - Direct indexed iteration over `_AbstractStructModel._allKeys` / `_value` (and unwrapped `_AbstractDynamicStructModel`), `_AbstractListModel._value`, and `_AbstractOrderedMapModel._value` / `_keys` in both `_walkCompare` and `_walkAllPathsAndValues` (eliminating per-container generator frames and duplicate `OrderedMap.has()+get()` lookups).
+    - Incrementally maintain the string `prefix` in `_walkAllPathsAndValues` and pass it into `Path.fromCleanParts(anchoring, pathStack, prefix)` so leaf `Path` objects skip re-joining segments.
+    - Replace `_compareEntriesWithValues: [status, data, path, entry][]` with flat parallel `_compareEntryValues: (_BaseModel | null)[]`, direct status comparisons in `_getRootChangedMap()`, and `Map.prototype.set.call(...)` while populating newly-allocated unfrozen `FreezableMap`s before `Object.freeze()`.
+- **Drive-by tests added:** `lib/js/metamodel/compare.test.mjs`:
+  - Extended DynamicStruct comparison test to cover `StateComparison.createInitial()` walking through `DynamicStructModel` and same-`WrappedType` nested edits.
+  - Added test covering `Path.toString()` caching across explicit/default anchoring (`null`, `Path.ROOT`, `Path.RELATIVE`), invalid `defaultAnchoring` `TYPE ERROR`, and `InitialStateComparison` with `Path.RELATIVE` and `null` anchoring.
+- **Benchmark delta (interleaved A/B vs. Opt 7 `625595b9`, plus paired cumulative vs. baseline `864dfa79`, all 11 SHA-256 digests `MATCH`):**
+
+| Scenario | Baseline (`864dfa79`) | After Opt 8 | Cumulative Speedup | Opt 7 → Opt 8 (CPU) | Heap Base → Opt 8 | Heap Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| `noop_proxy_draft` | 3.77 ms | **23.3 µs** | **161.5×** | −3.2% | 2,448 KB → **8 KB** | **−99.7%** |
+| `deep_leaf_metamorphose` | 8.01 ms | **157.9 µs** | **50.7×** | −20.5% | 1,653 KB → **68 KB** | **−95.9%** |
+| `wide_map_alpha_edit_and_compare` | 9.39 ms | **576.6 µs** | **16.3×** | **−33.9% (1.51×)** | 3,598 KB → **431 KB** | **−88.0%** |
+| `initial_comparison_full` | 54.80 ms | **4.40 ms** | **12.5×** | **−51.3% (2.05×)** | 52,321 KB → **2,667 KB** | **−94.9%** |
+| `wide_list_edit_and_compare` | 3.32 ms | **377.9 µs** | **8.8×** | −0.5% | 3,251 KB → **370 KB** | **−88.6%** |
+| `deep_leaf_compare` | 378.8 µs | **48.6 µs** | **7.8×** | **−17.3% (1.21×)** | 647 KB → **91 KB** | **−85.9%** |
+| `dependency_cascade` | 15.29 ms | **2.16 ms** | **7.1×** | **−11.5% (1.13×)** | 2,472 KB → **1,900 KB** | **−23.1%** |
+| `wide_map_unordered_edit_and_compare` | 4.00 ms | **579.9 µs** | **6.9×** | −9.5% wall | 3,422 KB → **426 KB** | **−87.6%** |
+| `initial_comparison_filtered` | 837.6 µs | **156.3 µs** | **5.4×** | **−50.7% (2.03×)** | 376 KB → **45 KB** | **−88.0%** |
+| `deserialize_root` | 33.13 ms | **7.98 ms** | **4.2×** | −36.5% | 19,693 KB → **6,679 KB** | **−66.1%** |
+| `get_entry_paths` | 625.1 µs | **238.1 µs** | **2.6×** | −0.6% | 168 KB → **16 KB** | **−90.6%** |
+| **Sum of scenario medians** | **133.55 ms** | **16.70 ms** | **8.00×** | — | — | — |
+
+- **Porting notes:** Self-contained to `path.ts` and `compare.ts`, zero public API changes, and cuts `initial_comparison_full` memory by another **63%** (7,238 KB → 2,667 KB, −94.9% vs. baseline) while doubling its speed.
 
 *(Remaining accepted commits follow below.)*
 
