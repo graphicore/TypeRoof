@@ -10,15 +10,15 @@
 
 ## Current Status / Resume Pointer
 
-- **Active step:** Step 6 — Replace `delete` with `null` & eliminate `Object.defineProperty` descriptor churn (complete, awaiting commit confirmation).
-- **Next step:** Step 7 — Optimize `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`).
+- **Active step:** Step 7 — Optimize `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`) (complete, awaiting commit confirmation).
+- **Next step:** Step 8 — Optimize `_AbstractStructModel`, `_AbstractListModel`, and `_AbstractOrderedMapModel` hot loops (`_getOwn`, `hasOwn`, `get`, `keyToIndex`, `#_metamorphoseGen`, `_lockItem`).
 - **Queue of hypotheses (re-ranked by Step 2 V8 CPU profile):**
   1. ~~**[HUGE — #1 in profile] Fix exponential `O(4^D)` proxy recursion in `_PotentialWriteProxy.hasDraft()` / `_handlerGet`**~~ — **DONE in Step 3 (`9ebd1a27`)** (`deep_leaf_metamorphose` **23.7×** faster, `noop_proxy_draft` **77.9×** faster).
   2. ~~**[HUGE — #2 in profile] `Path` construction & `compare.ts` / `StateComparison`**~~ — **DONE in Step 4 (`838bd46f`)** (`deep_leaf_compare` **4.7×**, `initial_comparison_full` **3.6×**, `wide_list` **2.7×**, `dependency_cascade` **2.4×**, `wide_map_unordered` **2.3×**, `initial_comparison_filtered` **1.9×**; full bench suite down from 6.5 s → 2.1 s).
   3. ~~**[BIG — #3 in profile] `OrderedMap` `KEYS_ALPHA` sorting (`sort_alpha`)**~~ — **DONE in Step 5 (`2e83fc9c`)** (`wide_map_alpha_edit_and_compare` **4.56×** faster: 4.38 ms → **959.8 µs**, now matching unordered map speed; full bench suite down to **1.7 s**).
-  4. ~~**[HUGE — EVERY MODEL IN DICTIONARY MODE] Replace `delete` (`OLD_STATE`, `_LOCAL_PROXIES`, `_OLD_TO_NEW_SLOT`, `_PRIMARY_SERIALIZED_VALUE`, `dependencies`) with `null` + eliminate `Object.defineProperty` descriptor churn**~~ — **DONE in Step 6** (`%HasFastProperties` flipped `false → true` across ALL 8 model classes; `deserialize_root` **2.34×** faster + **95% less heap**, `deep_leaf_metamorphose` **1.78×**, `dependency_cascade` **1.59×**, `initial_comparison_full` **1.50×**, `wide_list` **1.43×**, `wide_map_unordered` **1.28×**, `get_entry_paths` **1.22×**; full bench suite down to **1.25 s**!).
-  5. **[MEDIUM] `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`)**: eliminate intermediate arrays/sets/closures.
-  6. **[MEDIUM] `_AbstractStructModel.#_metamorphoseGen`, `_AbstractListModel`, `_AbstractOrderedMapModel` hot loops**: `deserialize_root` (~19.5 ms) and `dependency_cascade` (~3.4 ms) spend most remaining time inside struct/simple `metamorphoseGen` + `_lockItem` + `_getOwn` + GC.
+  4. ~~**[HUGE — EVERY MODEL IN DICTIONARY MODE] Replace `delete` (`OLD_STATE`, `_LOCAL_PROXIES`, `_OLD_TO_NEW_SLOT`, `_PRIMARY_SERIALIZED_VALUE`, `dependencies`) with `null` + eliminate `Object.defineProperty` descriptor churn**~~ — **DONE in Step 6 (`ebedb926`)** (`%HasFastProperties` flipped `false → true` across ALL 8 model classes; `deserialize_root` **2.34×** faster + **95% less heap**, `deep_leaf_metamorphose` **1.78×**, `dependency_cascade` **1.59×**, `initial_comparison_full` **1.50×**, `wide_list` **1.43×**, `wide_map_unordered` **1.28×**, `get_entry_paths` **1.22×**; full bench suite down to **1.25 s**!).
+  5. ~~**[MEDIUM] `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`)**~~ — **DONE in Step 7** (`deserialize_root` −21%, `dependency_cascade` −8.8%, `wide_map_unordered` −6.3%, `get_entry_paths` −6.1%, `initial_comparison_filtered` −4.4%, `deep_leaf_metamorphose` −3.6%; zero-allocation empty-dep fast path + single-pass `collectDependencies`).
+  6. **[MEDIUM] `_AbstractStructModel.#_metamorphoseGen`, `_AbstractListModel`, `_AbstractOrderedMapModel` hot loops**: `deserialize_root` (~7.7 ms), `dependency_cascade` (~1.95 ms), and `get_entry_paths` (~260 µs) spend most remaining time inside struct/map `_getOwn`, `hasOwn`, `get`, `keyToIndex`, `_lockItem`, and `#_metamorphoseGen`.
   7. **[EVALUATE] Sync fast-path vs. generator (`function*` / `yield*`) allocation overhead** on `metamorphose()` (especially simple models like `GenericModel` / `NumberModel` which can never yield a `ResourceRequirement`).
 
 ---
@@ -154,7 +154,7 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 - **Porting notes:** Tiny, surgical change (~30 lines across `util.ts` and `ordered-map-model.ts`). Zero API changes; full `Intl.Collator` semantics match `localeCompare(..., { sensitivity: "base" })`.
 
 ### Opt 4 — Eliminate V8 dictionary-mode transitions (`delete` → `null` & drop `Object.defineProperty` churn)
-- **Commit:** *(pending Step 6 commit)* — `[metamodel] replace delete with null and drop Object.defineProperty churn for V8 fast properties`
+- **Commit:** `ebedb926` — `[metamodel] replace delete with null and drop Object.defineProperty churn for V8 fast properties`
 - **Hypothesis (operator suspect validated via V8 `%HasFastProperties`!):** Checking `%HasFastProperties` on live model instances revealed that **every single immutable model** (`Struct`, `List`, `OrderedMap`, `DynamicStruct`, `String`, `Integer`, `Enum`, `SimpleOrEmpty`) AND every container draft was in **V8 slow dictionary mode** (`%HasFastProperties === false`!). Three causes worked together:
   1. `delete this[OLD_STATE]`, `delete this[_PRIMARY_SERIALIZED_VALUE]`, `delete this[_LOCAL_PROXIES]`, `delete this[_OLD_TO_NEW_SLOT]`, and `delete this.dependencies` forced V8 to convert fast-property instances into hash-table dictionary objects.
   2. Per-instance `Object.defineProperty(this, "dependencies", { get: () => ... })` closure allocated a fresh closure on every container draft and then morphed the property from accessor → writable data → non-writable data → deleted on cleanup.
@@ -185,6 +185,31 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 
 - **Heap delta/op (`--gc`):** `deserialize_root` dropped from **19,880 KB → 970.7 KB (−95.1%!)** because fast-property V8 instances avoid per-object dictionary backing stores and per-draft `dependencies` closure + descriptor allocations.
 - **Porting notes:** Very clean, mechanical, and actually **removes ~115 net lines** of boilerplate `Object.defineProperty` / `delete` casts across the 9 model files while keeping identical external semantics (frozen immutables, same `dependencies` behavior in primal/draft/immutable phases, GC of `OLD_STATE` and proxy maps preserved via `= null`).
+
+### Opt 5 — Allocation-free `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`)
+- **Commit:** *(pending Step 7 commit)* — `[metamodel/util+accessors] allocation-light collectDependencies, objectEntriesAreEqual, _getEntry, and getAllPathsAndValues`
+- **Hypothesis:** `collectDependencies` ran on every container `metamorphose()` and allocated `[...Object.entries(old), ...Object.entries(new)].filter(...)` + `Object.fromEntries(...)` + `new Set()` + `Object.keys(...)` even when `dependencyNamesSet.size === 0` (the common case for dependency-free containers). `objectEntriesAreEqual` allocated two `Object.keys()` arrays and did O(N²) `keysB.includes(key)`. `_getEntry` copied `pathInstance.parts` with `[...parts]` and allocated a `.reduce()` closure on every path lookup; `getAllPathsAndValues` used recursive generator `[value, key, ...path]` spreading (`O(depth²)`).
+- **Touchpoints:**
+  - `lib/js/metamodel/util.ts`:
+    - `objectEntriesAreEqual`: identity short-circuit (`depObjA === depObjB`), then `for..in` + `Object.hasOwn` key-count & strict equality check (zero allocations, `O(N)`).
+    - `collectDependencies`: fast-return shared `EMPTY_FROZEN_OBJECT` when both `dependencyNamesSet` and `staticDependencies` are empty; otherwise single-pass loop over `dependencyNamesSet` resolving from `updatedDependencies` / `oldStateDependencies`, unwrapping proxies inline, and allocating a `missing` array only on error.
+  - `lib/js/metamodel/accessors.ts`:
+    - `_getEntry`: keep `Path.fromString(path)` (leverages the existing interning cache — note: we verified bypassing `Path.fromString` regressed `get_entry_paths` by +15–25%!), iterate `pathInstance.parts` directly with a plain `for` loop (no `[...parts]` copy, no `.reduce()` closure), and call `accum.get(part)` directly for the `"get"` path.
+    - `getAllPathsAndValues`: stack-based `_collectPathsAndValues` helper (eliminates `O(depth²)` recursive generator array spreading while preserving exact generator return type & traversal order).
+- **Drive-by tests added:** `lib/js/metamodel/metamodel.test.mjs` (expanded `objectEntriesAreEqual` + `collectDependencies` test): covers same-ref shortcut, `{ a: undefined }` vs `{}` / `{ b: undefined }`, empty-dependency frozen result, static dependencies, and `updatedDependencies` shadowing `oldStateDependencies` with `undefined`.
+- **Benchmark delta (median of 3 runs vs. post-Opt-4 `ebedb926`, all digests `OK`):**
+
+| Scenario | Before (Opt 4) | After Opt 5 | Delta | Speedup |
+|---|---:|---:|---:|---:|
+| `deserialize_root` | 9.84 ms | **7.75 ms** | **−21.3%** | **1.27×** |
+| `dependency_cascade` | 2.14 ms | **1.95 ms** | **−8.8%** | **1.10×** |
+| `wide_map_unordered_edit_and_compare` | 830.6 µs | **778.0 µs** | **−6.3%** | **1.07×** |
+| `get_entry_paths` | 276.6 µs | **259.7 µs** | **−6.1%** | **1.06×** |
+| `wide_map_alpha_edit_and_compare` | 905.8 µs | **864.4 µs** | **−4.6%** | **1.05×** |
+| `initial_comparison_filtered` | 234.3 µs | **224.0 µs** | **−4.4%** | **1.05×** |
+| `deep_leaf_metamorphose` | 124.9 µs | **120.4 µs** | **−3.6%** | **1.04×** |
+
+- **Porting notes:** Small, self-contained changes in `util.ts` and `accessors.ts`. Important lesson confirmed by benchmarking: keep `Path.fromString()` inside `_getEntry()` because its interning cache beats manual string scanning on repeated path lookups.
 
 *(Remaining accepted commits follow below.)*
 
