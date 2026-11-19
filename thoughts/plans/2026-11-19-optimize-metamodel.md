@@ -10,16 +10,16 @@
 
 ## Current Status / Resume Pointer
 
-- **Active step:** Step 8 — Optimize `_AbstractStructModel`, `_AbstractListModel`, and `_AbstractOrderedMapModel` hot loops (complete, awaiting commit confirmation).
-- **Next step:** Step 9 — Evaluate sync fast-path vs. generator (`function*` / `yield*`) allocation overhead on `metamorphose()` (especially simple models like `GenericModel` / `NumberModel` which can never yield a `ResourceRequirement`).
+- **Active step:** Step 9 — Sync fast-path for simple models + plain field-only struct `#_metamorphoseGen` + allocation-light `_deserializeToMap` (complete, awaiting commit confirmation).
+- **Next step:** Final cumulative benchmark summary vs. baseline `864dfa79` & review next opportunities (e.g. compare/path or wrap-up).
 - **Queue of hypotheses (re-ranked by Step 2 V8 CPU profile):**
   1. ~~**[HUGE — #1 in profile] Fix exponential `O(4^D)` proxy recursion in `_PotentialWriteProxy.hasDraft()` / `_handlerGet`**~~ — **DONE in Step 3 (`9ebd1a27`)** (`deep_leaf_metamorphose` **23.7×** faster, `noop_proxy_draft` **77.9×** faster).
   2. ~~**[HUGE — #2 in profile] `Path` construction & `compare.ts` / `StateComparison`**~~ — **DONE in Step 4 (`838bd46f`)** (`deep_leaf_compare` **4.7×**, `initial_comparison_full` **3.6×**, `wide_list` **2.7×**, `dependency_cascade` **2.4×**, `wide_map_unordered` **2.3×**, `initial_comparison_filtered` **1.9×**; full bench suite down from 6.5 s → 2.1 s).
   3. ~~**[BIG — #3 in profile] `OrderedMap` `KEYS_ALPHA` sorting (`sort_alpha`)**~~ — **DONE in Step 5 (`2e83fc9c`)** (`wide_map_alpha_edit_and_compare` **4.56×** faster: 4.38 ms → **959.8 µs**, now matching unordered map speed; full bench suite down to **1.7 s**).
   4. ~~**[HUGE — EVERY MODEL IN DICTIONARY MODE] Replace `delete` (`OLD_STATE`, `_LOCAL_PROXIES`, `_OLD_TO_NEW_SLOT`, `_PRIMARY_SERIALIZED_VALUE`, `dependencies`) with `null` + eliminate `Object.defineProperty` descriptor churn**~~ — **DONE in Step 6 (`ebedb926`)** (`%HasFastProperties` flipped `false → true` across ALL 8 model classes; `deserialize_root` **2.34×** faster + **95% less heap**, `deep_leaf_metamorphose` **1.78×**, `dependency_cascade` **1.59×**, `initial_comparison_full` **1.50×**, `wide_list` **1.43×**, `wide_map_unordered` **1.28×**, `get_entry_paths` **1.22×**; full bench suite down to **1.25 s**!).
   5. ~~**[MEDIUM] `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`)**~~ — **DONE in Step 7 (`c6d5cafb`)** (`deserialize_root` −21%, `dependency_cascade` −8.8%, `wide_map_unordered` −6.3%, `get_entry_paths` −6.1%, `initial_comparison_filtered` −4.4%, `deep_leaf_metamorphose` −3.6%; zero-allocation empty-dep fast path + single-pass `collectDependencies`).
-  6. ~~**[BIG] `_AbstractStructModel`, `_AbstractListModel`, and `_AbstractOrderedMapModel` hot loops**~~ — **DONE in Step 8** (paired A/B vs. `c6d5cafb`: `wide_list` **2.28×** / −56%, `wide_map_alpha` **2.20×** / −55%, `wide_map_unordered` **1.98×** / −50%, `get_entry_paths` **1.84×** / −46%, `noop_proxy_draft` **1.81×** / −45%, `dependency_cascade` **1.80×** / −45%, `deep_leaf_metamorphose` **1.56×** / −36%, `initial_comparison_filtered` **1.34×** / −25%, `deep_leaf_compare` **1.28×** / −22%, `initial_comparison_full` **1.21×** / −18%, `deserialize_root` **1.13×** / −11%).
-  7. **[EVALUATE] Sync fast-path vs. generator (`function*` / `yield*`) allocation overhead** on `metamorphose()` (especially simple models like `GenericModel` / `NumberModel` which can never yield a `ResourceRequirement`).
+  6. ~~**[BIG] `_AbstractStructModel`, `_AbstractListModel`, and `_AbstractOrderedMapModel` hot loops**~~ — **DONE in Step 8 (`7f017c53`)** (paired A/B vs. `c6d5cafb`: `wide_list` **2.28×** / −56%, `wide_map_alpha` **2.20×** / −55%, `wide_map_unordered` **1.98×** / −50%, `get_entry_paths` **1.84×** / −46%, `noop_proxy_draft` **1.81×** / −45%, `dependency_cascade` **1.80×** / −45%, `deep_leaf_metamorphose` **1.56×** / −36%, `initial_comparison_filtered` **1.34×** / −25%, `deep_leaf_compare` **1.28×** / −22%, `initial_comparison_full` **1.21×** / −18%, `deserialize_root` **1.13×** / −11%).
+  7. ~~**[BIG for deserialization] Sync fast-path for `_BaseSimpleModel` + plain field-only struct `#_metamorphoseGen` + allocation-light `_deserializeToMap`**~~ — **DONE in Step 9** (interleaved A/B vs. `7f017c53`: `deserialize_root` **1.57×** faster: 12.17 ms → **7.75 ms** / −36.3%; `wide_list` −2.9% min / −9.3% med; `dependency_cascade` −2.9%; `deep_leaf_metamorphose` −1.3% min / −3.2% med; pure 100k simple-model lifecycle **1.48×** faster on CPU time).
 
 ---
 
@@ -212,7 +212,7 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 - **Porting notes:** Small, self-contained changes in `util.ts` and `accessors.ts`. Important lesson confirmed by benchmarking: keep `Path.fromString()` inside `_getEntry()` because its interning cache beats manual string scanning on repeated path lookups.
 
 ### Opt 6 — Container hot loops (`_AbstractStructModel`, `_AbstractOrderedMapModel`, `_AbstractListModel`)
-- **Commit:** *(pending Step 8 commit)* — `[metamodel/containers] optimize Struct, OrderedMap, and List hot loops and O(1) proxy slot lookup`
+- **Commit:** `7f017c53` — `[metamodel/containers] optimize Struct, OrderedMap, and List hot loops and O(1) proxy slot lookup`
 - **Hypothesis (from post-Opt-5 V8 CPU profile, 8,739 samples):** Over 35% of remaining CPU time sat in container hot paths: `_getOwn` (6.6%), `hasOwn` (5.1%), `struct.get` (4.8%), `ordered-map.#_metamorphoseGen` (3.9%), `ordered-map.keyToIndex` (3.6%), `struct.#_metamorphoseGen` (3.2%), `ordered-map.get` (2.9%), `ordered-map._HAS_DRAFT_FOR_PROXY` (4.5% combined), `struct._lockItem` (2.1%), `list._HAS_DRAFT_FOR_PROXY` (2.0% combined), `list.#_metamorphoseGen` (1.6%).
   - Structs were re-allocating `[...fields.keys(), ...foreignKeys.keys()]` on every `ownKeys()` / `keys()` / `[Symbol.iterator]`, checking 4–6 Maps on every `has()` / `get()` / `static has()` / `static get()`, running `iterMap` + `Object.fromEntries` in `collectChildDependencies`, and double-checking `hasOwn` inside `get()` → `_getOwn()`.
   - OrderedMap and List drafts did `O(N)` `this[_OLD_TO_NEW_SLOT].findIndex(...)` on every `_HAS_DRAFT_FOR_PROXY` / `_GET_DRAFT_FOR_PROXY`, spread `[...oldState].map(...)` + `_updateKeys()` in constructors, called `Object.values(this._value).length === 0` + `for (const index of this._value.keys())` + `oldState.get(String(oldIndex))` + `Object.freeze([key, immutable])` on unchanged entries in `#_metamorphoseGen`, and allocated `[index, message]` tuples on every `get()`.
@@ -252,6 +252,31 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 | `deserialize_root` | 12.760 ms | **11.333 ms** | **−11.2%** | **1.13×** |
 
 - **Porting notes:** Every single scenario improved by **11%–56%** (every single one!). All changes are local to the 3 container model files with zero public API changes. Note the subtle proxy-iteration trap caught by our unit test: `[Symbol.iterator]` must check `!this.isDraft && !_PotentialWriteProxy.isProxy(this)` before taking the direct `this._value` fast path, because `createMethodProxy` invokes `[Symbol.iterator]` with `this = proxy` where `this.isDraft === false`.
+
+### Opt 7 — Sync fast-path for `_BaseSimpleModel` + plain field-only struct `#_metamorphoseGen` + allocation-light `_deserializeToMap`
+- **Commit:** *(pending Step 9 commit)* — `[metamodel] direct sync metamorphose for simple models, plain-struct fast path, and allocation-light _deserializeToMap`
+- **Hypothesis (from post-Opt-6 `deserialize_root` V8 CPU profile):** Simple leaf models (`GenericModel`, `NumberModel`, `EnumModel`, `SimpleOrEmptyModel`) can never yield a `ResourceRequirement`, yet every `createPrimalState` / `metamorphose` allocated a generator frame and drove it through `driveResolverGenSyncFailing` + `yield* createPrimalStateGen` / `yield* metamorphoseGen`. Meanwhile, plain field-only structs (no foreign keys, links, coherence functions, fallbacks, or dependencies — the bulk of leaf/row structs in a tree) allocated `localScope` `Map`, `locked` `Set`, `changedDependencyNames` `Set`, proxy objects via `this.get(name)` during `initOrder`, and `_deserializeToMap` allocated `Object.entries()` + `this.ownKeys().entries()` on every struct deserialization.
+- **Touchpoints:**
+  - `lib/js/metamodel/base-model.ts`: mark `_BaseSimpleModel.static readonly _isSyncSimpleModel = true`; tighten `_BaseModel.metamorphose()` return type to `this`.
+  - `lib/js/metamodel/generic-model.ts`, `number-model.ts`, `enum-model.ts`, `simple-or-empty-model.ts`: implement synchronous `metamorphose(): this` directly; have `*metamorphoseGen()` delegate via `return this.metamorphose();` so the generator protocol remains 100% intact.
+  - `lib/js/metamodel/struct-model.ts`, `list-model.ts`, `ordered-map-model.ts`:
+    - When creating or metamorphosing a `_BaseSimpleModel` child (`_isSyncSimpleModel === true` / `instanceof _BaseSimpleModel`), invoke `Model.createPrimalState(...)` / `item.metamorphose()` synchronously instead of `yield* createPrimalStateGen` / `yield* metamorphoseGen`.
+    - Precompute static `_isPlainFieldStruct` on `_AbstractStructModel.createClass` (true iff no foreignKeys, links, coherenceFunctions, internalizedDependencies, fallBackValues, dependencies, staticDependencies, and all field models have `dependencies.size === 0`).
+    - Add a plain-struct fast path in `_AbstractStructModel.#_metamorphoseGen` that skips `localScope`/`locked`/`changedDependencyNames` allocations and `this.get(name)` proxy creation during `initOrder`, while preserving exact type-validation errors, unused-serialized-key checks, and no-op draft reusability (only writing back to `this._value` once `changed === true`).
+    - Optimize `_AbstractStructModel._deserializeToMap` to iterate `dict` via `for..in`/`Object.hasOwn`, array entries by index, and `ctor._ownKeys` by index instead of `Object.entries()` / `this.ownKeys().entries()`.
+- **Drive-by tests added:** `lib/js/metamodel/metamodel.test.mjs`: verifies plain field-only struct no-op child draft edit returns `OLD_STATE` and leaves the draft reusable for a subsequent real edit, and verifies `StringModel.metamorphoseGen()` returns the same frozen immutable as direct `metamorphose()`.
+- **Benchmark delta (3 interleaved A/B runs vs. Opt 6 `7f017c53`, all SHA-256 digests `OK`):**
+
+| Scenario | Opt 6 (min of 3) | Opt 7 (min of 3) | Delta | Speedup |
+|---|---:|---:|---:|---:|
+| `deserialize_root` | 12.171 ms | **7.752 ms** | **−36.3%** | **1.57×** |
+| `dependency_cascade` | 2.309 ms | **2.243 ms** | **−2.9%** | **1.03×** |
+| `wide_list_edit_and_compare` | 396.8 µs | **385.4 µs** | **−2.9%** | **1.03×** |
+| `deep_leaf_metamorphose` | 161.2 µs | **159.1 µs** | **−1.3%** | **1.01×** |
+| `noop_proxy_draft` | 23.7 µs | **23.6 µs** | **−0.5%** | **1.00×** |
+
+- **Micro-benchmark (isolated CPU time):** 100k `StringModel` create+draft+metamorphose cycles dropped from **116.7 ms → 78.8 ms (−32.5%, 1.48× faster)**; 40× 500-row table deserialization dropped from **245.3 ms → 159.3 ms wall (−35.1%, 1.54× faster)**.
+- **Porting notes:** Clean and self-contained. Keeping `*metamorphoseGen()` delegating to `this.metamorphose()` on the 4 simple model classes guarantees full backwards compatibility with any caller driving the generator protocol.
 
 *(Remaining accepted commits follow below.)*
 
