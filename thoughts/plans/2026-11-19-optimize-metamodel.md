@@ -10,16 +10,16 @@
 
 ## Current Status / Resume Pointer
 
-- **Active step:** Step 3 — Fix exponential `O(4^D)` `_PotentialWriteProxy.hasDraft()` / `_handlerGet` recursion (complete, awaiting commit confirmation).
-- **Next step:** Step 4 — Optimize `Path` construction & `compare.ts` / `StateComparison` (now the #1 hotspot across `deep_leaf_compare`, `dependency_cascade`, `wide_*`, and `initial_comparison_full`).
+- **Active step:** Step 4 — Optimize `Path` construction & `compare.ts` / `StateComparison` (complete, awaiting commit confirmation).
+- **Next step:** Step 5 — Optimize `OrderedMap` `KEYS_ALPHA` sorting (`sort_alpha` via cached `Intl.Collator` + skip re-sort when keys are unchanged).
 - **Queue of hypotheses (re-ranked by Step 2 V8 CPU profile):**
-  1. ~~**[HUGE — #1 in profile] Fix exponential `O(4^D)` proxy recursion in `_PotentialWriteProxy.hasDraft()` / `_handlerGet`**~~ — **DONE in Step 3** (`deep_leaf_metamorphose` **23.7×** faster, `noop_proxy_draft` **77.9×** faster, heap −90% / −99%).
-  2. **[HUGE — #2 in profile] `Path` construction & `compare.ts` / `StateComparison`**: `Path` constructor + `sanitize` + `toString` + `rawCompare` recursive spreading + `_getRootChangedMap` re-walking the tree via `getEntry` dominate `deep_leaf_compare` (~75%), `initial_comparison_full` (~65%, 30 ms), `dependency_cascade` (~55%), and `wide_list`/`wide_map` compares (~40%).
-  3. **[BIG — #3 in profile] `OrderedMap` `KEYS_ALPHA` sorting (`sort_alpha`)**: accounts for **49%** of `wide_map_alpha_edit_and_compare` (5.3 ms vs 2.2 ms unordered) — re-sorts all 800 keys with `String.prototype.localeCompare` (creating a new `Intl.Collator` internally per call!) even when no keys were added/removed/renamed, plus re-freezes all unchanged tuples.
+  1. ~~**[HUGE — #1 in profile] Fix exponential `O(4^D)` proxy recursion in `_PotentialWriteProxy.hasDraft()` / `_handlerGet`**~~ — **DONE in Step 3 (`9ebd1a27`)** (`deep_leaf_metamorphose` **23.7×** faster, `noop_proxy_draft` **77.9×** faster).
+  2. ~~**[HUGE — #2 in profile] `Path` construction & `compare.ts` / `StateComparison`**~~ — **DONE in Step 4** (`deep_leaf_compare` **4.7×**, `initial_comparison_full` **3.6×**, `wide_list` **2.7×**, `dependency_cascade` **2.4×**, `wide_map_unordered` **2.3×**, `initial_comparison_filtered` **1.9×**; full bench suite down from 6.5 s → 2.1 s).
+  3. **[BIG — #3 in profile] `OrderedMap` `KEYS_ALPHA` sorting (`sort_alpha`)**: now dominates `wide_map_alpha_edit_and_compare` (4.1 ms vs 1.0 ms unordered — **~75%** of its runtime!) and shows up in `deserialize_root` too.
   4. **[MEDIUM-HIGH] Replace `delete` (`OLD_STATE`, `_LOCAL_PROXIES`, `_OLD_TO_NEW_SLOT`, `_PRIMARY_SERIALIZED_VALUE`, `dependencies`) with `null` / `undefined` + eliminate `Object.defineProperty` descriptor churn**: V8 `--trace-deopt` showed repeated `wrong map` deopts across `_BaseModel`, `_AbstractStructModel`, `_AbstractGenericModel`, `_AbstractNumberModel`, `_getOwn`, `hasOwn`, `_lockItem`, `#_metamorphoseGen`. Setting fields to `null` keeps V8 fast properties (no dictionary-mode transition).
-  5. **[MEDIUM] `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`)**: eliminate intermediate arrays/sets/closures; `getAllPathsAndValues` is 14.9% of `initial_comparison_full` due to recursive generator spread copying.
-  6. **[MEDIUM] `_AbstractStructModel.#_metamorphoseGen`, `_AbstractListModel`, `_AbstractOrderedMapModel` hot loops**: `deserialize_root` spends ~35% inside struct/simple `metamorphoseGen` + `_lockItem` + `_getOwn` + GC; skip unnecessary `new Map()` / `Object.values(sparse)` / repeated `ownKeys()` / `Object.fromEntries`.
-  7. **[EVALUATE] Sync fast-path vs. generator (`function*` / `yield*`) allocation overhead** on `metamorphose()` (especially simple models like `GenericModel` / `NumberModel` which can never yield a `ResourceRequirement`, showing 9.2% combined self-time in `deserialize_root`).
+  5. **[MEDIUM] `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`)**: eliminate intermediate arrays/sets/closures.
+  6. **[MEDIUM] `_AbstractStructModel.#_metamorphoseGen`, `_AbstractListModel`, `_AbstractOrderedMapModel` hot loops**: `deserialize_root` (~19.5 ms) and `dependency_cascade` (~3.4 ms) spend most remaining time inside struct/simple `metamorphoseGen` + `_lockItem` + `_getOwn` + GC.
+  7. **[EVALUATE] Sync fast-path vs. generator (`function*` / `yield*`) allocation overhead** on `metamorphose()` (especially simple models like `GenericModel` / `NumberModel` which can never yield a `ResourceRequirement`).
 
 ---
 
@@ -65,7 +65,7 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 ## Accepted Optimization Catalogue
 
 ### Opt 1 — Fix exponential `O(4^D)` proxy-trap recursion in `_PotentialWriteProxy`
-- **Commit:** *(pending Step 3 commit)* — `[metamodel/proxy] eliminate O(4^D) proxy-trap recursion in _PotentialWriteProxy`
+- **Commit:** `9ebd1a27` — `[metamodel/proxy] eliminate O(4^D) proxy-trap recursion in _PotentialWriteProxy`
 - **Hypothesis:** When traversing nested models through a draft (`draft.get(a).get(b).get(c)...`), every proxy check `parent[_HAS_DRAFT_FOR_OLD_STATE_KEY](key)` invoked the parent Proxy's `_handlerGet` trap, wrapped the method in a fresh `createMethodProxy`, ran `apply`, and read `this.isDraft` on the Proxy — multiplying `hasDraft()` / `_handlerGet` calls by ~4× per nesting level (`O(4^D)`). At depth 7, a single leaf read triggered 475,016 `_handlerGet` calls and 52,806 `createMethodProxy` allocations.
 - **Touchpoints:** `lib/js/metamodel/potential-write-proxy.ts`:
   - `hasDraft()` & `create()`: query `parent[GET_DRAFT]` directly; if `undefined`, parent has no draft (so child cannot have one either — return `false` immediately); if a draft exists, call `parentDraft[_HAS_DRAFT_FOR_OLD_STATE_KEY](key)` on the raw draft instead of through the Proxy.
@@ -99,6 +99,37 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 
 - **Heap delta/op (`--gc`):** `deep_leaf_metamorphose`: **1,651 KB → 164.5 KB (−90%)**; `noop_proxy_draft`: **2,447 KB → 20.4 KB (−99.2%)**.
 - **Porting notes:** Very small, self-contained change in `potential-write-proxy.ts` (~35 lines net). Zero API or semantic change; huge win in TypeRoof's deeply nested document and TypeSpec trees (depth 6–12).
+
+### Opt 2 — Optimize `Path` construction and `compare.ts` / `StateComparison`
+- **Commit:** *(pending Step 4 commit)* — `[metamodel/compare+path] stack-based compare walk, value capture, and Path fast-path`
+- **Hypothesis:** V8 CPU profiles showed `Path` construction (`sanitize` `.map().flat()` + 4× `Object.defineProperty` + `toString` `[prefix, ...parts].join`), `rawCompare`'s recursive generator `O(depth²)` path-spread copying, `getAllPathsAndValues` recursive generator copying, and `_getRootChangedMap` re-walking the state tree from root via `getEntry()` for every changed path accounted for 40–75% of all comparison scenarios.
+- **Touchpoints:**
+  - `lib/js/metamodel/path.ts`:
+    - Direct property assignment + `Object.freeze(this)` instead of 4× `Object.defineProperty` per `Path`.
+    - Allocation-light `Path.sanitize` (single pass, skips `.split()` when no separator, no `.map().flat()`).
+    - `Path.fromCleanParts(explicitAnchoring, parts)` fast path for already-clean model keys (validates cleanly and falls back to full `fromParts` if any segment contains `/`, `.`, `..`, or `""`). Used by `compare`, `StateComparison`, `InitialStateComparison`, and `Path.slice`.
+    - `Path.toString`: avoid `[prefix, ...this.parts].join(...)` spread array allocation.
+  - `lib/js/metamodel/compare.ts`:
+    - Replace recursive generator `rawCompare` with stack-based `_walkCompare(oldState, newState, pathStack, emit)` (eliminates `O(depth²)` array copies and nested generator frames while keeping identical traversal order; `rawCompare` and `compare` remain public generators wrapping `_walkCompare`).
+    - Direct indexed reads on `_AbstractListModel.value` and `_AbstractOrderedMapModel.value` instead of integer↔string `keyToIndex` / `String(i)` / `has()` / `get()` round-trips.
+    - Capture `newEntry` alongside `(status, data, path)` in `StateComparison` and `InitialStateComparison` (`_walkAllPathsAndValues` stack walk + `getEntry` capture in filtered initial comparisons), so `_getRootChangedMap()` reuses the already-resolved entries instead of re-walking from root.
+    - Hoist constant status `Set`s out of `_getRootChangedMap()` and avoid double `Map.has()` + `Map.get()` in `getDetaislMap()` / `getChangedMap()`.
+- **Drive-by tests added:** `lib/js/metamodel/metamodel.test.mjs` (+1 comprehensive `Path` behavioral test covering anchoring, `toString`, sanitization of `//`/`.`/`..`/numbers, `append`, `slice`, `parent`, `startsWith`, `equals`, `toRelative`).
+- **Benchmark delta (median of 3 runs vs. post-Opt-1 `9ebd1a27`, all digests `OK`):**
+
+| Scenario | Before (Opt 1) | After Opt 2 | Delta | Speedup |
+|---|---:|---:|---:|---:|
+| `deep_leaf_compare` | 218.0 µs | **46.0 µs** | **−78.9%** | **4.74×** |
+| `initial_comparison_full` | 30.80 ms | **8.48 ms** | **−72.5%** | **3.63×** |
+| `wide_list_edit_and_compare` | 1.99 ms | **739.5 µs** | **−62.8%** | **2.69×** |
+| `dependency_cascade` | 8.37 ms | **3.45 ms** | **−58.7%** | **2.42×** |
+| `wide_map_unordered_edit_and_compare` | 2.28 ms | **1.02 ms** | **−55.6%** | **2.25×** |
+| `initial_comparison_filtered` | 514.9 µs | **269.1 µs** | **−47.7%** | **1.91×** |
+| `wide_map_alpha_edit_and_compare` | 5.39 ms | **4.09 ms** | **−24.2%** | **1.32×** |
+| `get_entry_paths` | 369.5 µs | 350.1 µs | −5.2% | 1.06× |
+
+- **Heap delta/op (`--gc`, vs baseline):** `deep_leaf_compare` **642 KB → 126 KB (−80%)**, `wide_list_edit_and_compare` **3,270 KB → 1,075 KB (−67%)**, `initial_comparison_full` **52,256 KB → 9,157 KB (−82.5%)**, `initial_comparison_filtered` **374 KB → 167 KB (−55%)**.
+- **Porting notes:** Clean, localized changes in `path.ts` and `compare.ts`. `Path` instances are now `Object.freeze(this)` (same external immutability as previous non-writable `defineProperty` fields, plus prevents ad-hoc property additions). `rawCompare` and `compare` public generator signatures and exact output ordering are preserved.
 
 *(Remaining accepted commits follow below.)*
 
