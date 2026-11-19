@@ -10,15 +10,15 @@
 
 ## Current Status / Resume Pointer
 
-- **Active step:** Step 7 — Optimize `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`) (complete, awaiting commit confirmation).
-- **Next step:** Step 8 — Optimize `_AbstractStructModel`, `_AbstractListModel`, and `_AbstractOrderedMapModel` hot loops (`_getOwn`, `hasOwn`, `get`, `keyToIndex`, `#_metamorphoseGen`, `_lockItem`).
+- **Active step:** Step 8 — Optimize `_AbstractStructModel`, `_AbstractListModel`, and `_AbstractOrderedMapModel` hot loops (complete, awaiting commit confirmation).
+- **Next step:** Step 9 — Evaluate sync fast-path vs. generator (`function*` / `yield*`) allocation overhead on `metamorphose()` (especially simple models like `GenericModel` / `NumberModel` which can never yield a `ResourceRequirement`).
 - **Queue of hypotheses (re-ranked by Step 2 V8 CPU profile):**
   1. ~~**[HUGE — #1 in profile] Fix exponential `O(4^D)` proxy recursion in `_PotentialWriteProxy.hasDraft()` / `_handlerGet`**~~ — **DONE in Step 3 (`9ebd1a27`)** (`deep_leaf_metamorphose` **23.7×** faster, `noop_proxy_draft` **77.9×** faster).
   2. ~~**[HUGE — #2 in profile] `Path` construction & `compare.ts` / `StateComparison`**~~ — **DONE in Step 4 (`838bd46f`)** (`deep_leaf_compare` **4.7×**, `initial_comparison_full` **3.6×**, `wide_list` **2.7×**, `dependency_cascade` **2.4×**, `wide_map_unordered` **2.3×**, `initial_comparison_filtered` **1.9×**; full bench suite down from 6.5 s → 2.1 s).
   3. ~~**[BIG — #3 in profile] `OrderedMap` `KEYS_ALPHA` sorting (`sort_alpha`)**~~ — **DONE in Step 5 (`2e83fc9c`)** (`wide_map_alpha_edit_and_compare` **4.56×** faster: 4.38 ms → **959.8 µs**, now matching unordered map speed; full bench suite down to **1.7 s**).
   4. ~~**[HUGE — EVERY MODEL IN DICTIONARY MODE] Replace `delete` (`OLD_STATE`, `_LOCAL_PROXIES`, `_OLD_TO_NEW_SLOT`, `_PRIMARY_SERIALIZED_VALUE`, `dependencies`) with `null` + eliminate `Object.defineProperty` descriptor churn**~~ — **DONE in Step 6 (`ebedb926`)** (`%HasFastProperties` flipped `false → true` across ALL 8 model classes; `deserialize_root` **2.34×** faster + **95% less heap**, `deep_leaf_metamorphose` **1.78×**, `dependency_cascade` **1.59×**, `initial_comparison_full` **1.50×**, `wide_list` **1.43×**, `wide_map_unordered` **1.28×**, `get_entry_paths` **1.22×**; full bench suite down to **1.25 s**!).
-  5. ~~**[MEDIUM] `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`)**~~ — **DONE in Step 7** (`deserialize_root` −21%, `dependency_cascade` −8.8%, `wide_map_unordered` −6.3%, `get_entry_paths` −6.1%, `initial_comparison_filtered` −4.4%, `deep_leaf_metamorphose` −3.6%; zero-allocation empty-dep fast path + single-pass `collectDependencies`).
-  6. **[MEDIUM] `_AbstractStructModel.#_metamorphoseGen`, `_AbstractListModel`, `_AbstractOrderedMapModel` hot loops**: `deserialize_root` (~7.7 ms), `dependency_cascade` (~1.95 ms), and `get_entry_paths` (~260 µs) spend most remaining time inside struct/map `_getOwn`, `hasOwn`, `get`, `keyToIndex`, `_lockItem`, and `#_metamorphoseGen`.
+  5. ~~**[MEDIUM] `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`)**~~ — **DONE in Step 7 (`c6d5cafb`)** (`deserialize_root` −21%, `dependency_cascade` −8.8%, `wide_map_unordered` −6.3%, `get_entry_paths` −6.1%, `initial_comparison_filtered` −4.4%, `deep_leaf_metamorphose` −3.6%; zero-allocation empty-dep fast path + single-pass `collectDependencies`).
+  6. ~~**[BIG] `_AbstractStructModel`, `_AbstractListModel`, and `_AbstractOrderedMapModel` hot loops**~~ — **DONE in Step 8** (paired A/B vs. `c6d5cafb`: `wide_list` **2.28×** / −56%, `wide_map_alpha` **2.20×** / −55%, `wide_map_unordered` **1.98×** / −50%, `get_entry_paths` **1.84×** / −46%, `noop_proxy_draft` **1.81×** / −45%, `dependency_cascade` **1.80×** / −45%, `deep_leaf_metamorphose` **1.56×** / −36%, `initial_comparison_filtered` **1.34×** / −25%, `deep_leaf_compare` **1.28×** / −22%, `initial_comparison_full` **1.21×** / −18%, `deserialize_root` **1.13×** / −11%).
   7. **[EVALUATE] Sync fast-path vs. generator (`function*` / `yield*`) allocation overhead** on `metamorphose()` (especially simple models like `GenericModel` / `NumberModel` which can never yield a `ResourceRequirement`).
 
 ---
@@ -187,7 +187,7 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 - **Porting notes:** Very clean, mechanical, and actually **removes ~115 net lines** of boilerplate `Object.defineProperty` / `delete` casts across the 9 model files while keeping identical external semantics (frozen immutables, same `dependencies` behavior in primal/draft/immutable phases, GC of `OLD_STATE` and proxy maps preserved via `= null`).
 
 ### Opt 5 — Allocation-free `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`)
-- **Commit:** *(pending Step 7 commit)* — `[metamodel/util+accessors] allocation-light collectDependencies, objectEntriesAreEqual, _getEntry, and getAllPathsAndValues`
+- **Commit:** `c6d5cafb` — `[metamodel/util+accessors] allocation-light collectDependencies, objectEntriesAreEqual, _getEntry, and getAllPathsAndValues`
 - **Hypothesis:** `collectDependencies` ran on every container `metamorphose()` and allocated `[...Object.entries(old), ...Object.entries(new)].filter(...)` + `Object.fromEntries(...)` + `new Set()` + `Object.keys(...)` even when `dependencyNamesSet.size === 0` (the common case for dependency-free containers). `objectEntriesAreEqual` allocated two `Object.keys()` arrays and did O(N²) `keysB.includes(key)`. `_getEntry` copied `pathInstance.parts` with `[...parts]` and allocated a `.reduce()` closure on every path lookup; `getAllPathsAndValues` used recursive generator `[value, key, ...path]` spreading (`O(depth²)`).
 - **Touchpoints:**
   - `lib/js/metamodel/util.ts`:
@@ -210,6 +210,48 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 | `deep_leaf_metamorphose` | 124.9 µs | **120.4 µs** | **−3.6%** | **1.04×** |
 
 - **Porting notes:** Small, self-contained changes in `util.ts` and `accessors.ts`. Important lesson confirmed by benchmarking: keep `Path.fromString()` inside `_getEntry()` because its interning cache beats manual string scanning on repeated path lookups.
+
+### Opt 6 — Container hot loops (`_AbstractStructModel`, `_AbstractOrderedMapModel`, `_AbstractListModel`)
+- **Commit:** *(pending Step 8 commit)* — `[metamodel/containers] optimize Struct, OrderedMap, and List hot loops and O(1) proxy slot lookup`
+- **Hypothesis (from post-Opt-5 V8 CPU profile, 8,739 samples):** Over 35% of remaining CPU time sat in container hot paths: `_getOwn` (6.6%), `hasOwn` (5.1%), `struct.get` (4.8%), `ordered-map.#_metamorphoseGen` (3.9%), `ordered-map.keyToIndex` (3.6%), `struct.#_metamorphoseGen` (3.2%), `ordered-map.get` (2.9%), `ordered-map._HAS_DRAFT_FOR_PROXY` (4.5% combined), `struct._lockItem` (2.1%), `list._HAS_DRAFT_FOR_PROXY` (2.0% combined), `list.#_metamorphoseGen` (1.6%).
+  - Structs were re-allocating `[...fields.keys(), ...foreignKeys.keys()]` on every `ownKeys()` / `keys()` / `[Symbol.iterator]`, checking 4–6 Maps on every `has()` / `get()` / `static has()` / `static get()`, running `iterMap` + `Object.fromEntries` in `collectChildDependencies`, and double-checking `hasOwn` inside `get()` → `_getOwn()`.
+  - OrderedMap and List drafts did `O(N)` `this[_OLD_TO_NEW_SLOT].findIndex(...)` on every `_HAS_DRAFT_FOR_PROXY` / `_GET_DRAFT_FOR_PROXY`, spread `[...oldState].map(...)` + `_updateKeys()` in constructors, called `Object.values(this._value).length === 0` + `for (const index of this._value.keys())` + `oldState.get(String(oldIndex))` + `Object.freeze([key, immutable])` on unchanged entries in `#_metamorphoseGen`, and allocated `[index, message]` tuples on every `get()`.
+- **Touchpoints:**
+  - `lib/js/metamodel/struct-model.ts`:
+    - Precompute static `_ownKeys`, `_allKeys`, `_ownKeySet`, and boolean feature flags (`_hasForeignKeys`, `_hasLinks`, `_hasInternalizedDependencies`, `_hasFallBackValues`) once in `createClass`.
+    - Replace array-allocating `for (const map of [...])` in `static has` / `static get` with direct Map checks.
+    - Replace `iterMap` + `Object.fromEntries` in `collectChildDependencies` with a direct loop (and `{}` fast path for empty `Set`).
+    - Fast-path immutable `get()` (`if (!this.isDraft) { const own = this._value.get(key); if (own !== undefined) return own; }`) and split `_getOwnUnchecked(key)` to eliminate redundant `hasOwn` checks.
+    - Optimize `_lockItem` (direct `_ownKeySet` / `_value.get`, skip `_lockDependencies` & `objectEntriesAreEqual` when `descriptor.dependencies.size === 0`) and `#_metamorphoseGen` (drop `getSerialized` closure & `Object.entries` on empty deps, iterate `ctor._ownKeys` by index).
+    - Optimize `[Symbol.iterator]` (skip `this.get()` only when `!this.isDraft && !_PotentialWriteProxy.isProxy(this)` — caught by our existing proxy-iteration test!).
+  - `lib/js/metamodel/ordered-map-model.ts`:
+    - Populate `_OLD_TO_NEW_SLOT` and `_keys` in one indexed loop over `oldState._value` in the constructor (eliminating `[...oldState].map()` + `_updateKeys()`).
+    - Add lazy `_proxyToSlot: Map<unknown, OldToNewSlot> | null` (V8 fast-property slot initialized to `null`, cleared to `null` in `#_lockAndFreeze`, kept in sync on `arraySplice` removals/dedup) + O(1) `_findSlotIndexByProxy` / `_findSlotIndexByOldKey` fast paths.
+    - Optimize `get()`, `keyToIndex()`, `indexOfKey()` to avoid double `_keys.has()+_keys.get()` and tuple allocations; read `oldState._value[slot[0]][1]` directly.
+    - Optimize `#_metamorphoseGen` with indexed loops, empty-slot check without `Object.values()`, `hasDeps` guard before `objectEntriesAreEqual`, reuse of already-frozen `[key, immutable]` tuples, and indexed no-change check.
+  - `lib/js/metamodel/list-model.ts`:
+    - Same container optimizations: indexed constructor slot init, lazy `_proxyToSlot` Map + O(1) `_findSlotIndexByProxy` / `_findSlotIndexByOldIndex` (cleaned up on `splice` and `#_lockAndFreeze`), direct `oldState._value[oldIndex]` access (eliminating `String(oldIndex)` + `parseInt` round-trips), fast `get()` without `[index, message]` tuple allocation on valid keys, and indexed `#_metamorphoseGen` / `ownKeys()` / `[Symbol.iterator]`.
+- **V8 hidden-class verification:** `%HasFastProperties` confirmed `true` for all 6 states (Struct / List / OrderedMap immutable + draft with active proxy).
+- **Drive-by tests added:** `lib/js/metamodel/metamodel.test.mjs`:
+  - Extended proxy-iteration test to also verify iterating a proxied Struct escalates writes.
+  - Added behavioral test verifying List & OrderedMap proxy escalation after `splice`/`unshift`/`delete` index shifts and detached-draft behavior after removal.
+- **Benchmark delta (paired back-to-back A/B of 3 runs each vs. Opt 5 `c6d5cafb` under identical host load; all SHA-256 digests `OK`):**
+
+| Scenario | Opt 5 (min of 3) | Opt 6 (min of 3) | Delta | Speedup |
+|---|---:|---:|---:|---:|
+| `wide_list_edit_and_compare` | 931.6 µs | **409.1 µs** | **−56.1%** | **2.28×** |
+| `wide_map_alpha_edit_and_compare` | 1.554 ms | **705.3 µs** | **−54.6%** | **2.20×** |
+| `wide_map_unordered_edit_and_compare` | 1.380 ms | **695.2 µs** | **−49.6%** | **1.98×** |
+| `get_entry_paths` | 453.6 µs | **246.6 µs** | **−45.6%** | **1.84×** |
+| `noop_proxy_draft` | 42.7 µs | **23.6 µs** | **−44.7%** | **1.81×** |
+| `dependency_cascade` | 3.953 ms | **2.194 ms** | **−44.5%** | **1.80×** |
+| `deep_leaf_metamorphose` | 253.7 µs | **162.3 µs** | **−36.0%** | **1.56×** |
+| `initial_comparison_filtered` | 394.1 µs | **294.0 µs** | **−25.4%** | **1.34×** |
+| `deep_leaf_compare` | 71.4 µs | **55.7 µs** | **−22.0%** | **1.28×** |
+| `initial_comparison_full` | 10.325 ms | **8.506 ms** | **−17.6%** | **1.21×** |
+| `deserialize_root` | 12.760 ms | **11.333 ms** | **−11.2%** | **1.13×** |
+
+- **Porting notes:** Every single scenario improved by **11%–56%** (every single one!). All changes are local to the 3 container model files with zero public API changes. Note the subtle proxy-iteration trap caught by our unit test: `[Symbol.iterator]` must check `!this.isDraft && !_PotentialWriteProxy.isProxy(this)` before taking the direct `this._value` fast path, because `createMethodProxy` invokes `[Symbol.iterator]` with `this = proxy` where `this.isDraft === false`.
 
 *(Remaining accepted commits follow below.)*
 
