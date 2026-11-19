@@ -10,13 +10,13 @@
 
 ## Current Status / Resume Pointer
 
-- **Active step:** Step 5 — Optimize `OrderedMap` `KEYS_ALPHA` sorting (complete, awaiting commit confirmation).
-- **Next step:** Step 6 — Replace `delete` (`OLD_STATE`, `_LOCAL_PROXIES`, `_OLD_TO_NEW_SLOT`, `_PRIMARY_SERIALIZED_VALUE`, `dependencies`) with `null` / `undefined` + evaluate `Object.defineProperty` descriptor churn.
+- **Active step:** Step 6 — Replace `delete` with `null` & eliminate `Object.defineProperty` descriptor churn (complete, awaiting commit confirmation).
+- **Next step:** Step 7 — Optimize `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`).
 - **Queue of hypotheses (re-ranked by Step 2 V8 CPU profile):**
   1. ~~**[HUGE — #1 in profile] Fix exponential `O(4^D)` proxy recursion in `_PotentialWriteProxy.hasDraft()` / `_handlerGet`**~~ — **DONE in Step 3 (`9ebd1a27`)** (`deep_leaf_metamorphose` **23.7×** faster, `noop_proxy_draft` **77.9×** faster).
   2. ~~**[HUGE — #2 in profile] `Path` construction & `compare.ts` / `StateComparison`**~~ — **DONE in Step 4 (`838bd46f`)** (`deep_leaf_compare` **4.7×**, `initial_comparison_full` **3.6×**, `wide_list` **2.7×**, `dependency_cascade` **2.4×**, `wide_map_unordered` **2.3×**, `initial_comparison_filtered` **1.9×**; full bench suite down from 6.5 s → 2.1 s).
-  3. ~~**[BIG — #3 in profile] `OrderedMap` `KEYS_ALPHA` sorting (`sort_alpha`)**~~ — **DONE in Step 5** (`wide_map_alpha_edit_and_compare` **4.56×** faster: 4.38 ms → **959.8 µs**, now matching unordered map speed; full bench suite down to **1.7 s**).
-  4. **[MEDIUM-HIGH] Replace `delete` (`OLD_STATE`, `_LOCAL_PROXIES`, `_OLD_TO_NEW_SLOT`, `_PRIMARY_SERIALIZED_VALUE`, `dependencies`) with `null` / `undefined` + eliminate `Object.defineProperty` descriptor churn**: V8 `--trace-deopt` showed repeated `wrong map` deopts across `_BaseModel`, `_AbstractStructModel`, `_AbstractGenericModel`, `_AbstractNumberModel`, `_getOwn`, `hasOwn`, `_lockItem`, `#_metamorphoseGen`. Setting fields to `null` keeps V8 fast properties (no dictionary-mode transition).
+  3. ~~**[BIG — #3 in profile] `OrderedMap` `KEYS_ALPHA` sorting (`sort_alpha`)**~~ — **DONE in Step 5 (`2e83fc9c`)** (`wide_map_alpha_edit_and_compare` **4.56×** faster: 4.38 ms → **959.8 µs**, now matching unordered map speed; full bench suite down to **1.7 s**).
+  4. ~~**[HUGE — EVERY MODEL IN DICTIONARY MODE] Replace `delete` (`OLD_STATE`, `_LOCAL_PROXIES`, `_OLD_TO_NEW_SLOT`, `_PRIMARY_SERIALIZED_VALUE`, `dependencies`) with `null` + eliminate `Object.defineProperty` descriptor churn**~~ — **DONE in Step 6** (`%HasFastProperties` flipped `false → true` across ALL 8 model classes; `deserialize_root` **2.34×** faster + **95% less heap**, `deep_leaf_metamorphose` **1.78×**, `dependency_cascade` **1.59×**, `initial_comparison_full` **1.50×**, `wide_list` **1.43×**, `wide_map_unordered` **1.28×**, `get_entry_paths` **1.22×**; full bench suite down to **1.25 s**!).
   5. **[MEDIUM] `util.ts` (`collectDependencies`, `objectEntriesAreEqual`) & `accessors.ts` (`_getEntry`, `getAllPathsAndValues`)**: eliminate intermediate arrays/sets/closures.
   6. **[MEDIUM] `_AbstractStructModel.#_metamorphoseGen`, `_AbstractListModel`, `_AbstractOrderedMapModel` hot loops**: `deserialize_root` (~19.5 ms) and `dependency_cascade` (~3.4 ms) spend most remaining time inside struct/simple `metamorphoseGen` + `_lockItem` + `_getOwn` + GC.
   7. **[EVALUATE] Sync fast-path vs. generator (`function*` / `yield*`) allocation overhead** on `metamorphose()` (especially simple models like `GenericModel` / `NumberModel` which can never yield a `ResourceRequirement`).
@@ -132,7 +132,7 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 - **Porting notes:** Clean, localized changes in `path.ts` and `compare.ts`. `Path` instances are now `Object.freeze(this)` (same external immutability as previous non-writable `defineProperty` fields, plus prevents ad-hoc property additions). `rawCompare` and `compare` public generator signatures and exact output ordering are preserved.
 
 ### Opt 3 — Optimize `OrderedMap` `KEYS_ALPHA` sorting & skip redundant key-only re-sort
-- **Commit:** *(pending Step 5 commit)* — `[metamodel/ordered-map] cache Intl.Collator in sort_alpha and skip redundant key-only re-sort`
+- **Commit:** `2e83fc9c` — `[metamodel/ordered-map] cache Intl.Collator in sort_alpha and skip redundant key-only re-sort`
 - **Hypothesis:** Post-Opt-2 V8 CPU profile of `wide_map_alpha_edit_and_compare` showed **65.2%** of total samples in `sort_alpha` (62.6%) + `[MAP_ORDER.KEYS_ALPHA]` (2.6%): `String.prototype.localeCompare(b, undefined, { sensitivity: "base" })` re-parses locale options on every comparison (~50× slower than a cached `Intl.Collator`), `[MAP_ORDER.KEYS_ALPHA]` built an intermediate `Map`, `keys[]`, and fresh `[key, data]` tuples instead of sorting entries directly, and `#_metamorphoseGen` re-sorted the entire map even on value-only edits where the key sequence was identical to `oldState`.
 - **Touchpoints:**
   - `lib/js/metamodel/util.ts`: replace per-call `a.localeCompare(b, undefined, { sensitivity: "base" })` with a module-level cached `new Intl.Collator(undefined, { sensitivity: "base" }).compare(a, b)` (~50× faster on actual sorts, identical ordering semantics).
@@ -152,6 +152,39 @@ Captured on **Node v24.22.1** at commit `43250c36` via `scripts/bench-metamodel.
 - **Actual sort micro-check (800-key `KEYS_ALPHA` insert forcing re-sort):** drops from ~3.4 ms (`localeCompare`) to **856 µs** (4× faster end-to-end; pure sort step 24.4 ms → **0.46 ms** on shuffled 800 keys, **53×** faster).
 - **Heap delta/op (`--gc`):** `wide_map_alpha_edit_and_compare` **1,246 KB → 835.7 KB (−33% vs. baseline)**.
 - **Porting notes:** Tiny, surgical change (~30 lines across `util.ts` and `ordered-map-model.ts`). Zero API changes; full `Intl.Collator` semantics match `localeCompare(..., { sensitivity: "base" })`.
+
+### Opt 4 — Eliminate V8 dictionary-mode transitions (`delete` → `null` & drop `Object.defineProperty` churn)
+- **Commit:** *(pending Step 6 commit)* — `[metamodel] replace delete with null and drop Object.defineProperty churn for V8 fast properties`
+- **Hypothesis (operator suspect validated via V8 `%HasFastProperties`!):** Checking `%HasFastProperties` on live model instances revealed that **every single immutable model** (`Struct`, `List`, `OrderedMap`, `DynamicStruct`, `String`, `Integer`, `Enum`, `SimpleOrEmpty`) AND every container draft was in **V8 slow dictionary mode** (`%HasFastProperties === false`!). Three causes worked together:
+  1. `delete this[OLD_STATE]`, `delete this[_PRIMARY_SERIALIZED_VALUE]`, `delete this[_LOCAL_PROXIES]`, `delete this[_OLD_TO_NEW_SLOT]`, and `delete this.dependencies` forced V8 to convert fast-property instances into hash-table dictionary objects.
+  2. Per-instance `Object.defineProperty(this, "dependencies", { get: () => ... })` closure allocated a fresh closure on every container draft and then morphed the property from accessor → writable data → non-writable data → deleted on cleanup.
+  3. Per-instance `Object.defineProperty` on `_IS_DRAFT_MARKER`, `_value`, and `_keys` created multiple descriptor transitions even though `Object.freeze(this)` at the end of lock/freeze already makes every own property `writable: false, configurable: false`.
+- **Touchpoints:** All 9 model implementation files:
+  - `lib/js/metamodel/base-model.ts`: initialize `this[_IS_DRAFT_MARKER] = true` directly (no `Object.defineProperty`); widen base `get dependencies()` return type to support container `DependenciesMap` override.
+  - `lib/js/metamodel/generic-model.ts`, `number-model.ts`, `enum-model.ts`, `simple-or-empty-model.ts`: initialize `_value` and `[_PRIMARY_SERIALIZED_VALUE]` directly with stable hidden-class shape in constructor; replace `delete this[OLD_STATE]` / `delete this[_PRIMARY_SERIALIZED_VALUE]` with `= null`; drop redundant `Object.defineProperty` calls before `Object.freeze(this)`.
+  - `lib/js/metamodel/struct-model.ts`, `list-model.ts`, `ordered-map-model.ts`, `dynamic-struct-model.ts`: replace per-instance `Object.defineProperty(this, "dependencies", { get })` closure + descriptor morphing with a prototype getter `override get dependencies()` backed by a plain `this._dependencies` slot (initialized to `null`, set to `Object.freeze(dependenciesData)` in `#_metamorphoseGen`, reset to `null` in `#_metamorphoseCleanUp`); initialize `_value`, `_keys`, `[_LOCAL_PROXIES]` / `[_OLD_TO_NEW_SLOT]`, and `[_PRIMARY_SERIALIZED_VALUE]` consistently in constructor; clear transient slots to `null` instead of `delete` in `#_lockAndFreeze` before `Object.freeze(this)`.
+- **V8 hidden-class verification (`node --allow-natives-syntax`):**
+  - Before: `S immutable: false`, `S draft: false`, `String imm: false`, `Int imm: false`, `List imm: false`, `Map imm: false`.
+  - After: **`true` across ALL 7 checks** (every draft and every immutable model stays in V8 fast-properties mode).
+- **Drive-by tests added:** `lib/js/metamodel/metamodel.test.mjs` (+1 lifecycle test): verifies frozen immutability (`Object.isFrozen`, `TypeError` on strict writes to `_value` / `dependencies`), `oldState` throwing `LIFECYCLE ERROR` after freeze, draft `dependencies` delegation to `OLD_STATE`, no-op metamorphose cleanup allowing subsequent re-metamorphose on the same draft across Struct, List, and OrderedMap.
+- **Benchmark delta (median of 3 runs vs. post-Opt-3 `2e83fc9c`, all digests `OK`):**
+
+| Scenario | Before (Opt 3) | After Opt 4 | Delta | Speedup | Cumulative vs. Baseline |
+|---|---:|---:|---:|---:|---:|
+| `deserialize_root` | 18.79 ms | **8.03 ms** | **−57.3%** | **2.34×** | **2.71×** |
+| `deep_leaf_metamorphose` | 220.0 µs | **123.4 µs** | **−43.9%** | **1.78×** | **40.6×** |
+| `dependency_cascade` | 3.40 ms | **2.14 ms** | **−37.3%** | **1.59×** | **4.15×** |
+| `initial_comparison_full` | 8.41 ms | **5.68 ms** | **−32.5%** | **1.48×** | **5.59×** |
+| `wide_list_edit_and_compare` | 724.1 µs | **506.1 µs** | **−30.1%** | **1.43×** | **3.46×** |
+| `wide_map_unordered_edit_and_compare` | 1.03 ms | **806.2 µs** | **−21.7%** | **1.28×** | **2.47×** |
+| `get_entry_paths` | 373.7 µs | **306.6 µs** | **−18.0%** | **1.22×** | **1.41×** |
+| `initial_comparison_filtered` | 284.7 µs | **235.6 µs** | **−17.2%** | **1.21×** | **2.23×** |
+| `noop_proxy_draft` | 30.4 µs | **26.0 µs** | **−14.6%** | **1.17×** | **79.6×** |
+| `deep_leaf_compare` | 45.6 µs | **40.7 µs** | **−10.8%** | **1.12×** | **5.53×** |
+| `wide_map_alpha_edit_and_compare` | 959.2 µs | **898.6 µs** | **−6.3%** | **1.07×** | **6.47×** |
+
+- **Heap delta/op (`--gc`):** `deserialize_root` dropped from **19,880 KB → 970.7 KB (−95.1%!)** because fast-property V8 instances avoid per-object dictionary backing stores and per-draft `dependencies` closure + descriptor allocations.
+- **Porting notes:** Very clean, mechanical, and actually **removes ~115 net lines** of boilerplate `Object.defineProperty` / `delete` casts across the 9 model files while keeping identical external semantics (frozen immutables, same `dependencies` behavior in primal/draft/immutable phases, GC of `OLD_STATE` and proxy maps preserved via `= null`).
 
 *(Remaining accepted commits follow below.)*
 
